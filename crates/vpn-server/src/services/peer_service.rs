@@ -1268,12 +1268,28 @@ impl PeerService {
         &self,
         query: &vpn_api_types::peer::AdminPeerQuery,
     ) -> Result<vpn_api_types::Page<vpn_api_types::peer::AdminPeerView>> {
-        use crate::repositories::peer_repo_sqlite::AdminPeerFilter;
+        use crate::repositories::{
+            peer_repo_sqlite::{AdminPeerFilter, AdminPeerOrder},
+            SortDir,
+        };
         let page = query.page.unwrap_or(1).max(1);
         let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
         let filter = AdminPeerFilter {
             search: query.search.clone(),
             status: query.status.clone(),
+            user_id: query.user_id.clone(),
+            group_id: query.group_id.clone(),
+            site_gateway: query.site_gateway.clone(),
+            os: query.os.clone(),
+            client_version: query.client_version.clone(),
+            gateway_id: query.gateway_id.clone(),
+            last_seen_from: query.last_seen_from,
+            last_seen_to: query.last_seen_to,
+            created_from: query.created_from,
+            created_to: query.created_to,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            order_by: AdminPeerOrder::parse(query.order_by.as_deref()),
+            order_dir: SortDir::parse(query.order_dir.as_deref()),
             page,
             page_size,
         };
@@ -2935,12 +2951,7 @@ mod tests {
     async fn list_admin_peers_returns_username() {
         let svc = service(setup_pool().await);
         svc.register("user-1", &reg("PK1")).await.unwrap();
-        let query = vpn_api_types::peer::AdminPeerQuery {
-            page: None,
-            page_size: None,
-            search: None,
-            status: None,
-        };
+        let query = vpn_api_types::peer::AdminPeerQuery::default();
         let page = svc.list_admin_peers(&query).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].username, "alice");

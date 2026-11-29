@@ -23,3 +23,36 @@ export function isValidCidr(cidr: string): boolean {
 export function parseCidrText(text: string): string[] {
   return [...new Set(text.split(/[\s,，]+/u).filter(Boolean))];
 }
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return null;
+    value = value * 256 + Number(part);
+  }
+  return value;
+}
+
+/** IPv4 地址是否落在 CIDR 内（任一非法输入返回 false）。 */
+export function ipInCidr(ip: string, cidr: string): boolean {
+  const [base, bits] = cidr.trim().split('/');
+  const addr = ipv4ToInt(ip);
+  const net = ipv4ToInt(base ?? '');
+  const prefix = Number(bits);
+  if (addr === null || net === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+  const size = 2 ** (32 - prefix);
+  return Math.floor(addr / size) === Math.floor(net / size);
+}
+
+/**
+ * 列表搜索用：输入完整 IPv4 时按「包含该地址」匹配网段，否则按子串匹配。
+ * 例如搜索 10.1.2.3 能找到包含它的 10.1.0.0/16。
+ */
+export function cidrMatches(query: string, cidr: string): boolean {
+  const q = query.trim();
+  if (!q) return true;
+  if (ipv4ToInt(q) !== null) return ipInCidr(q, cidr) || cidr.includes(q);
+  return cidr.toLowerCase().includes(q.toLowerCase());
+}

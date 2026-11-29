@@ -3,7 +3,6 @@ import {
   Alert,
   App,
   Button,
-  Card,
   Form,
   Input,
   Modal,
@@ -18,16 +17,18 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs from 'dayjs';
 
 import { apiKeysApi } from '@/services/apiKeys';
+import { PageHeader } from '@/components/PageHeader';
+import { FilterBar, type FilterField } from '@/components/list/FilterBar';
+import { ListCard } from '@/components/list/ListCard';
+import { RelativeTime } from '@/components/list/cells';
+import { useUrlFilters } from '@/hooks/useUrlFilters';
+import { useNow } from '@/hooks/useNow';
 import type { ApiKeyDto, CreateApiKeyResponse } from '@/types/api';
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
 
 const DEFAULT_SCOPE = 'admin:*';
 
-function formatTime(value: number | null): React.ReactNode {
-  if (!value) return <Text type="secondary">从未</Text>;
-  return <span title={dayjs(value).format('YYYY-MM-DD HH:mm:ss')}>{dayjs(value).fromNow()}</span>;
-}
 
 export function ApiKeysPage() {
   const { message, modal } = App.useApp();
@@ -36,10 +37,29 @@ export function ApiKeysPage() {
   const [created, setCreated] = useState<CreateApiKeyResponse | null>(null);
   const [form] = Form.useForm<{ name: string; scopes: string }>();
 
-  const { data, isLoading } = useQuery({
+  const filters = useUrlFilters(20);
+  const { values } = filters;
+  const now = useNow(60_000);
+  const keysQuery = useQuery({
     queryKey: ['api-keys'],
     queryFn: () => apiKeysApi.listApiKeys(),
   });
+  const rows = useMemo(() => {
+    const q = values.q?.trim().toLowerCase() ?? '';
+    return (keysQuery.data ?? []).filter((k) => {
+      if (q && ![k.name, k.id, k.createdBy, ...k.scopes].some((v) => v?.toLowerCase().includes(q))) return false;
+      if (values.status && k.status !== values.status) return false;
+      if (values.usage === 'never' && k.lastUsedAt) return false;
+      if (values.usage === 'recent' && (!k.lastUsedAt || now - k.lastUsedAt > 7 * 86_400_000)) return false;
+      if (values.usage === 'stale' && (!k.lastUsedAt || now - k.lastUsedAt <= 30 * 86_400_000)) return false;
+      return true;
+    });
+  }, [keysQuery.data, values, now]);
+  const fields: FilterField[] = [
+    { kind: 'search', key: 'q', placeholder: '搜索名称 / ID / 权限范围' },
+    { kind: 'select', key: 'status', label: '状态', options: [{ value: 'active', label: '启用' }, { value: 'revoked', label: '已吊销' }] },
+    { kind: 'select', key: 'usage', label: '使用情况', options: [{ value: 'recent', label: '近 7 天用过' }, { value: 'stale', label: '超过 30 天未用' }, { value: 'never', label: '从未使用' }] },
+  ];
 
   const createMutation = useMutation({
     mutationFn: apiKeysApi.createApiKey,
@@ -103,12 +123,14 @@ export function ApiKeysPage() {
         title: '最近使用',
         dataIndex: 'lastUsedAt',
         width: 150,
-        render: (_, record) => formatTime(record.lastUsedAt),
+        sorter: (a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0),
+        render: (_, record) => <RelativeTime value={record.lastUsedAt} empty="从未" />,
       },
       {
         title: '创建时间',
         dataIndex: 'createdAt',
         width: 150,
+        sorter: (a, b) => a.createdAt - b.createdAt,
         render: (_, record) => (
           <span title={dayjs(record.createdAt).format('YYYY-MM-DD HH:mm:ss')}>
             {dayjs(record.createdAt).format('YYYY-MM-DD')}
@@ -157,37 +179,42 @@ export function ApiKeysPage() {
 
   return (
     <div>
-      <div className="page-heading">
-        <div>
-          <span className="bp-eyebrow">开放接口</span>
-          <Title level={4} style={{ margin: '6px 0 0' }}>
-            服务账号 API Key
-          </Title>
-        </div>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-          创建 API Key
-        </Button>
-      </div>
-
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        <Alert
-          type="info"
-          showIcon
-          message="用于第三方系统调用易链开放 API"
-          description="API Key 创建后只显示一次。请保存在外部系统密钥管理中，不要写入前端代码或公开仓库。"
+      <PageHeader
+        title="API Key"
+        description="供第三方系统调用开放 API 的服务账号密钥"
+        extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>创建 API Key</Button>}
+      />
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 16 }}
+        message="API Key 创建后只显示一次"
+        description="请保存在外部系统密钥管理中，不要写入前端代码或公开仓库。不再使用的 Key 请及时吊销。"
+      />
+      <FilterBar filters={filters} fields={fields} />
+      <ListCard
+        title="API Key 列表"
+        total={rows.length}
+        onRefresh={() => void keysQuery.refetch()}
+        refreshing={keysQuery.isFetching}
+        error={keysQuery.error}
+        errorTitle="加载 API Key 失败"
+      >
+        <Table<ApiKeyDto>
+          scroll={{ x: 820 }}
+          rowKey="id"
+          loading={keysQuery.isPending}
+          columns={columns}
+          dataSource={rows}
+          pagination={{
+            current: filters.page,
+            pageSize: filters.pageSize,
+            hideOnSinglePage: true,
+            showSizeChanger: true,
+            onChange: (p, size) => filters.setPage(p, size),
+          }}
         />
-
-        <Card>
-          <Table<ApiKeyDto>
-        scroll={{ x: 760 }}
-            rowKey="id"
-            loading={isLoading}
-            columns={columns}
-            dataSource={data ?? []}
-            pagination={false}
-          />
-        </Card>
-      </Space>
+      </ListCard>
 
       <Modal
         title="创建 API Key"

@@ -5,6 +5,8 @@ use chrono::Utc;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use vpn_core::{AppError, Result};
 
+use super::SortDir;
+
 /// 数据库行（peers 表）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PeerRow {
@@ -477,8 +479,10 @@ impl SqlitePeerRepository {
                FROM peers p JOIN users u ON p.user_id = u.id"#,
         );
         Self::push_admin_where(&mut qb, filter);
-        // NULL last_seen_at 排最后：先按 IS NULL 升序，再按值降序。
-        qb.push(" ORDER BY (p.last_seen_at IS NULL) ASC, p.last_seen_at DESC LIMIT ");
+        // 排序列与方向均来自白名单枚举；NULL 排最后，p.id 作为稳定次级键保证翻页一致。
+        qb.push(" ORDER BY ");
+        qb.push(filter.order_by.sql_clause(filter.order_dir));
+        qb.push(" LIMIT ");
         qb.push_bind(page_size as i64);
         qb.push(" OFFSET ");
         qb.push_bind(offset);
@@ -504,7 +508,7 @@ impl SqlitePeerRepository {
         Ok(count.0)
     }
 
-    /// 拼接 admin 列表 WHERE 子句（search / status）；绑定值用占位符防注入。
+    /// 拼接 admin 列表 WHERE 子句；用户输入全部走绑定参数，枚举取值只拼接白名单常量。
     fn push_admin_where(qb: &mut QueryBuilder<Sqlite>, filter: &AdminPeerFilter) {
         let mut first = true;
         let mut clause = |qb: &mut QueryBuilder<Sqlite>| {
@@ -516,33 +520,210 @@ impl SqlitePeerRepository {
             }
         };
 
-        if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(search) = super::non_empty(&filter.search) {
             clause(qb);
-            let pattern = format!("%{}%", search);
-            qb.push("(u.username LIKE ");
-            qb.push_bind(pattern.clone());
-            qb.push(" OR p.device_name LIKE ");
-            qb.push_bind(pattern);
+            let pattern = super::like_contains(search);
+            qb.push("(");
+            let mut columns = [
+                "u.username",
+                "u.email",
+                "p.device_name",
+                "p.vpn_ip",
+                "p.endpoint",
+                "p.wg_public_key",
+            ]
+            .into_iter()
+            .peekable();
+            while let Some(column) = columns.next() {
+                qb.push(column);
+                qb.push(" LIKE ");
+                qb.push_bind(pattern.clone());
+                qb.push(" ESCAPE '\\'");
+                if columns.peek().is_some() {
+                    qb.push(" OR ");
+                }
+            }
             qb.push(")");
         }
 
-        if let Some(status) = filter.status.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(status) = super::non_empty(&filter.status) {
             clause(qb);
             qb.push("p.status = ");
             qb.push_bind(status.to_string());
         }
+
+        if let Some(user_id) = super::non_empty(&filter.user_id) {
+            clause(qb);
+            qb.push("p.user_id = ");
+            qb.push_bind(user_id.to_string());
+        }
+
+        match super::non_empty(&filter.group_id) {
+            Some("none") => {
+                clause(qb);
+                qb.push(
+                    "NOT EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = p.user_id)",
+                );
+            }
+            Some(group_id) => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = p.user_id AND m.group_id = ");
+                qb.push_bind(group_id.to_string());
+                qb.push(")");
+            }
+            None => {}
+        }
+
+        match super::non_empty(&filter.site_gateway) {
+            Some("yes") => {
+                clause(qb);
+                qb.push("p.routed_subnets <> ''");
+            }
+            Some("no") => {
+                clause(qb);
+                qb.push("p.routed_subnets = ''");
+            }
+            _ => {}
+        }
+
+        if let Some(os) = super::non_empty(&filter.os) {
+            clause(qb);
+            qb.push("p.os_info LIKE ");
+            qb.push_bind(super::like_contains(os));
+            qb.push(" ESCAPE '\\'");
+        }
+
+        if let Some(version) = super::non_empty(&filter.client_version) {
+            clause(qb);
+            let version = version.trim_start_matches('v');
+            qb.push("p.client_version LIKE ");
+            qb.push_bind(super::like_prefix(version));
+            qb.push(" ESCAPE '\\'");
+        }
+
+        if let Some(gateway_id) = super::non_empty(&filter.gateway_id) {
+            // 与 Cluster::fill_gateway_status 的判定一致：远程租约有效 → 远程网关；
+            // 无远程租约且本地租约有效 → 内置网关（"local"）。
+            clause(qb);
+            qb.push("p.status = 'online' AND ");
+            if gateway_id == crate::cluster::BUILTIN {
+                qb.push("NOT EXISTS (SELECT 1 FROM cluster_remote_leases r WHERE r.vpn_ip = p.vpn_ip) AND EXISTS (SELECT 1 FROM cluster_local_leases l WHERE l.vpn_ip = p.vpn_ip AND l.peer_id = p.id AND l.public_key = p.wg_public_key AND l.client_until > ");
+                qb.push_bind(filter.now_ms);
+                qb.push(")");
+            } else {
+                qb.push("EXISTS (SELECT 1 FROM cluster_remote_leases r WHERE r.vpn_ip = p.vpn_ip AND r.peer_id = p.id AND r.public_key = p.wg_public_key AND r.draining = 0 AND r.issued_until > ");
+                qb.push_bind(filter.now_ms);
+                qb.push(" AND r.client_until > ");
+                qb.push_bind(filter.now_ms);
+                qb.push(" AND r.gateway_id = ");
+                qb.push_bind(gateway_id.to_string());
+                qb.push(")");
+            }
+        }
+
+        for (column, op, value) in [
+            ("p.last_seen_at", ">=", filter.last_seen_from),
+            ("p.last_seen_at", "<=", filter.last_seen_to),
+            ("p.created_at", ">=", filter.created_from),
+            ("p.created_at", "<=", filter.created_to),
+        ] {
+            if let Some(value) = value {
+                clause(qb);
+                qb.push(column);
+                qb.push(" ");
+                qb.push(op);
+                qb.push(" ");
+                qb.push_bind(value);
+            }
+        }
+    }
+}
+
+/// admin peer 列表可排序列（白名单）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdminPeerOrder {
+    #[default]
+    LastSeenAt,
+    CreatedAt,
+    DeviceName,
+    Username,
+    VpnIp,
+}
+
+impl AdminPeerOrder {
+    /// 非法值回退 LastSeenAt。
+    pub fn parse(input: Option<&str>) -> Self {
+        match input {
+            Some("created_at") => Self::CreatedAt,
+            Some("device_name") => Self::DeviceName,
+            Some("username") => Self::Username,
+            Some("vpn_ip") => Self::VpnIp,
+            _ => Self::LastSeenAt,
+        }
+    }
+
+    fn sql_clause(self, dir: Option<SortDir>) -> String {
+        let (column, default_dir) = match self {
+            Self::LastSeenAt => ("p.last_seen_at", SortDir::Desc),
+            Self::CreatedAt => ("p.created_at", SortDir::Desc),
+            Self::DeviceName => ("p.device_name", SortDir::Asc),
+            Self::Username => ("u.username", SortDir::Asc),
+            Self::VpnIp => ("p.vpn_ip", SortDir::Asc),
+        };
+        let dir = dir.unwrap_or(default_dir).sql();
+        format!("({column} IS NULL) ASC, {column} {dir}, p.id {dir}")
     }
 }
 
 /// admin peer 列表过滤条件（已归一化：page/page_size 已套默认值）。
 #[derive(Debug, Clone)]
 pub struct AdminPeerFilter {
-    /// 模糊匹配 username / device_name（None 表示不过滤）
+    /// 模糊匹配 username / email / device_name / vpn_ip / endpoint / 公钥
     pub search: Option<String>,
     /// 状态精确筛选（None 表示不过滤）
     pub status: Option<String>,
+    pub user_id: Option<String>,
+    /// 用户所属分组；`Some("none")` 表示未分组
+    pub group_id: Option<String>,
+    /// yes / no
+    pub site_gateway: Option<String>,
+    pub os: Option<String>,
+    pub client_version: Option<String>,
+    pub gateway_id: Option<String>,
+    pub last_seen_from: Option<i64>,
+    pub last_seen_to: Option<i64>,
+    pub created_from: Option<i64>,
+    pub created_to: Option<i64>,
+    /// 判定租约是否有效的当前时刻（unix ms）
+    pub now_ms: i64,
+    pub order_by: AdminPeerOrder,
+    pub order_dir: Option<SortDir>,
     pub page: u32,
     pub page_size: u32,
+}
+
+impl Default for AdminPeerFilter {
+    fn default() -> Self {
+        Self {
+            search: None,
+            status: None,
+            user_id: None,
+            group_id: None,
+            site_gateway: None,
+            os: None,
+            client_version: None,
+            gateway_id: None,
+            last_seen_from: None,
+            last_seen_to: None,
+            created_from: None,
+            created_to: None,
+            now_ms: 0,
+            order_by: AdminPeerOrder::LastSeenAt,
+            order_dir: None,
+            page: 1,
+            page_size: 20,
+        }
+    }
 }
 
 /// admin peer 列表行（peers JOIN users）。
@@ -815,12 +996,7 @@ mod tests {
     }
 
     fn admin_filter_default() -> AdminPeerFilter {
-        AdminPeerFilter {
-            search: None,
-            status: None,
-            page: 1,
-            page_size: 20,
-        }
+        AdminPeerFilter::default()
     }
 
     #[tokio::test]

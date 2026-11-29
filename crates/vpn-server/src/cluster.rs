@@ -1630,12 +1630,7 @@ mod tests {
     async fn listed_device(cluster: &Cluster, id: &str) -> AdminPeerView {
         let mut page = cluster
             .peer
-            .list_admin_peers(&vpn_api_types::peer::AdminPeerQuery {
-                page: None,
-                page_size: None,
-                search: None,
-                status: None,
-            })
+            .list_admin_peers(&vpn_api_types::peer::AdminPeerQuery::default())
             .await
             .unwrap();
         cluster.fill_gateway_status(&mut page.items).await.unwrap();

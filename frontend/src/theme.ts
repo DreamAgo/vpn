@@ -117,6 +117,7 @@ export function applyThemeAppearance(palette: ThemePalette, mode: ThemeMode) {
   root.style.setProperty('--ink-faint', surfaces.inkFaint);
   root.style.setProperty('--line', surfaces.line);
   root.style.setProperty('--line-strong', surfaces.lineStrong);
+  root.style.setProperty('--row-hover', surfaces.tableHover);
   root.style.setProperty('--code-bg', surfaces.codeBg);
   root.style.setProperty('--code-border', surfaces.codeBorder);
   root.style.setProperty('--code-text', surfaces.codeText);

@@ -23,7 +23,7 @@ pub struct AuditLogDto {
 /// 审计日志查询参数（GET /admin/audit-logs）。
 ///
 /// 不传任何时间筛选时，后端默认返回最近 7 天，避免全表扫描。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditLogQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -45,6 +45,12 @@ pub struct AuditLogQuery {
     /// 精确匹配 action
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// 来源 IP（子串匹配）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// 关键字：模糊匹配操作者、动作、目标、来源 IP
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

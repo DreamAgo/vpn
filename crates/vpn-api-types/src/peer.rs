@@ -235,18 +235,56 @@ pub struct UpdatePeerRoutesResponse {
 }
 
 /// admin peer 列表查询参数（GET /admin/peers）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 所有筛选条件均为可选且按 AND 组合；时间参数为 unix ms（含边界）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AdminPeerQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_size: Option<u32>,
-    /// 模糊匹配 username / device_name
+    /// 模糊匹配 username / email / device_name / vpn_ip / endpoint / 公钥
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     /// 按状态筛选
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// 所属用户 id（精确）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// 所属用户的人工分组 id；"none" 表示用户未分组
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// 站点网关："yes"（配置了 LAN 网段）| "no"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_gateway: Option<String>,
+    /// 操作系统关键字（模糊匹配 os_info，如 windows / macos / linux / android / ios）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// 客户端版本（前缀匹配，如 "0.1.5"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    /// 集群当前连接的网关 id（仅在线节点；"local" 为内置网关）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    /// 最后心跳时间起（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_from: Option<i64>,
+    /// 最后心跳时间止（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_to: Option<i64>,
+    /// 注册时间起（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_from: Option<i64>,
+    /// 注册时间止（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_to: Option<i64>,
+    /// 排序字段：last_seen_at（默认）| created_at | device_name | username | vpn_ip
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<String>,
+    /// 排序方向："asc" | "desc"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_dir: Option<String>,
 }
 
 #[cfg(test)]
