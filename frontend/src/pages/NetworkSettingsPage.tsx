@@ -6,6 +6,7 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { systemApi } from '@/services/auth';
 import type { DataPlaneSettings, UpdateNetworkSettingsRequest } from '@/types/api';
 import { isValidCidr } from '@/utils/cidr';
+import { SettingsPage } from '@/components/SettingsPage';
 
 const { Title, Paragraph } = Typography;
 const QUERY_KEY = ['network-settings'];
@@ -101,17 +102,24 @@ export function NetworkSettingsPage() {
   const domainRule = { pattern: /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$/, message: '请输入完整域名，不支持通配符' };
   const restartChanges = data ? changedRestartFields(data.applied, data.desired) : [];
 
-  return <div>
-    <div className="page-heading">
-      <div><span className="bp-eyebrow">数据面策略</span><Title level={4} style={{ margin: '6px 0 0' }}>网络设置</Title></div>
-      <Button type="primary" icon={<SaveOutlined />} disabled={restarting || !data || isError} loading={mutation.isPending} onClick={() => void save()}>保存配置</Button>
-    </div>
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+  return <SettingsPage
+    title="网络设置"
+    description="虚拟子网、混淆、LAN 路由、路由排除、内置 DNS 与隧道 MTU"
+    sections={[
+      { id: 'net-basic', title: '基础 VPN' },
+      { id: 'net-obfs', title: 'UDP 混淆' },
+      { id: 'net-lan', title: 'LAN 路由' },
+      { id: 'net-exclude', title: '按网络排除路由' },
+      { id: 'net-dns', title: '内置 DNS' },
+      { id: 'net-mtu', title: '隧道 MTU' },
+    ]}
+    extra={<Button type="primary" icon={<SaveOutlined />} disabled={restarting || !data || isError} loading={mutation.isPending} onClick={() => void save()}>保存配置</Button>}
+  >
       {isError && <Alert showIcon type="error" message="网络参数加载失败" description={error instanceof Error ? error.message : '请稍后重试'} action={<Button onClick={() => void refetch()}>重试</Button>} />}
       {data?.restartRequired && <Alert showIcon type="warning" message="存在待重启配置" description={`待生效：${restartChanges.join('、')}。点击全局“重启服务端”使配置生效；若包含虚拟子网，重启前暂停节点注册。`} />}
       <Alert showIcon type="info" message="生效方式" description="基础 VPN 与混淆配置重启后生效；LAN 路由和 DNS 转发规则保存后生效；路由排除规则通过客户端心跳同步，无需重启；客户端 DNS 在新连接或重连时应用。环境变量只用于首次初始化。" />
       <Form form={form} layout="vertical" disabled={restarting || !data || isError || mutation.isPending} onValuesChange={() => { editVersion.current += 1; }}>
-        <Card title="基础 VPN" loading={isLoading}>
+        <Card id="net-basic" title="基础 VPN" loading={isLoading}>
           <Row gutter={16}>
             <Col xs={24} md={12}><Form.Item name={['desired','vpn','vpnSubnet']} label="虚拟子网" rules={[{ required: true }, { validator: (_, value) => isValidCidr(value) ? Promise.resolve() : Promise.reject(new Error('请输入合法 IPv4 CIDR')) }]}><Input placeholder="10.8.0.0/24" /></Form.Item></Col>
             <Col xs={24} md={12}><Form.Item name={['desired','vpn','vpnEndpoint']} label="公网 Endpoint" rules={[{ required: true }, endpointRule]}><Input /></Form.Item></Col>
@@ -122,7 +130,7 @@ export function NetworkSettingsPage() {
           <Paragraph type="secondary">已有任何节点记录（包括已删除记录）时不能更改虚拟子网，以免地址错配。</Paragraph>
         </Card>
 
-        <Card title="UDP 混淆" style={{ marginTop: 16 }}>
+        <Card id="net-obfs" title="UDP 混淆" style={{ marginTop: 16 }}>
           <Form.Item name={['desired','obfs','enabled']} label="启用混淆" valuePropName="checked"><Switch disabled={!data?.pskConfigured} /></Form.Item>
           {data && !data.pskConfigured && <Alert type="warning" showIcon message="尚未配置 VPN_OBFS_PSK，无法启用混淆" style={{ marginBottom: 16 }} />}
           <Row gutter={16}>
@@ -133,12 +141,12 @@ export function NetworkSettingsPage() {
           </Row>
         </Card>
 
-        <Card title="LAN 路由" style={{ marginTop: 16 }}>
+        <Card id="net-lan" title="LAN 路由" style={{ marginTop: 16 }}>
           <Form.Item name="serverRoutes" label="CIDR 列表" rules={[{ validator: (_, routes: string[] = []) => routes.every((route) => isValidCidr(route) && route !== '0.0.0.0/0') ? Promise.resolve() : Promise.reject(new Error('请输入合法 IPv4 CIDR，且不能使用 0.0.0.0/0')) }]}><Select mode="tags" tokenSeparators={[',']} placeholder="192.168.0.0/16" /></Form.Item>
           <Paragraph type="secondary">允许使用 10.0.0.0/8 等覆盖 VPN 子网的宽泛 LAN/组路由；禁止默认路由。</Paragraph>
         </Card>
 
-        <Card title="按网络排除 VPN 路由" style={{ marginTop: 16 }}>
+        <Card id="net-exclude" title="按网络排除 VPN 路由" style={{ marginTop: 16 }}>
           <Paragraph type="secondary">客户端处于指定网络时，不接管列出的目标网段，TCP、UDP 和 ICMP 都由系统现有路由处理。离开该网络后恢复 VPN；VPN 虚拟子网始终保留。其他代理仍可能影响实际路径。规则切换后，已有连接可能需要重新建立。</Paragraph>
           <Form.List name="localRouteBypass" rules={[{
             validator: (_, rules: unknown[] = []) => rules.length <= MAX_BYPASS_RULES
@@ -172,7 +180,7 @@ export function NetworkSettingsPage() {
           </Form.List>
         </Card>
 
-        <Card title="内置 DNS" style={{ marginTop: 16 }}>
+        <Card id="net-dns" title="内置 DNS" style={{ marginTop: 16 }}>
           <Form.Item name={['desired','dns','mode']} label="客户端 DNS 策略" rules={[{ required: true }]}>
             <Radio.Group optionType="button">
               <Radio.Button value="disabled">关闭</Radio.Button>
@@ -211,7 +219,7 @@ export function NetworkSettingsPage() {
           </Form.List>
         </Card>
 
-        <Card title="隧道 MTU" style={{ marginTop: 16 }}>
+        <Card id="net-mtu" title="隧道 MTU" style={{ marginTop: 16 }}>
           <Form.Item name={['desired','mtu','mode']} label="模式" rules={[{ required: true }]}><Radio.Group optionType="button"><Radio.Button value="fixed">固定</Radio.Button><Radio.Button value="auto">自动</Radio.Button></Radio.Group></Form.Item>
           <Paragraph type="secondary">{mode === 'auto' ? '按路径探测并限制在范围内。' : '所有平台使用默认 MTU。'}</Paragraph>
           <Row gutter={16}>
@@ -219,6 +227,5 @@ export function NetworkSettingsPage() {
           </Row>
         </Card>
       </Form>
-    </Space>
-  </div>;
+  </SettingsPage>;
 }

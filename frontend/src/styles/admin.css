@@ -297,3 +297,85 @@ a.cell-identity-name:hover {
     width: 100%;
   }
 }
+
+/* ---------- 设置类页面 ---------- */
+.settings-page-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin: -24px -28px 0;
+  padding: 20px 28px 4px;
+  background: var(--bg-1);
+  border-bottom: 1px solid transparent;
+}
+.settings-page-header .page-header {
+  margin-bottom: 12px;
+}
+.settings-page-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+}
+.settings-page-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+/* 旧页面卡片之间的 marginTop 由 gap 统一接管 */
+.settings-page-content > .ant-card,
+.settings-page-content > form > .ant-card + .ant-card {
+  margin-top: 0 !important;
+}
+.settings-page-content > form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.settings-page-content .ant-card {
+  border-radius: 10px;
+  scroll-margin-top: 96px;
+}
+.settings-page-nav {
+  position: sticky;
+  top: 96px;
+  width: 180px;
+  flex: none;
+  padding: 12px 8px;
+}
+.settings-page-nav-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-faint);
+  padding: 0 0 8px 16px;
+}
+@media (max-width: 1200px) {
+  .settings-page-nav {
+    display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .settings-page-header {
+    margin: -20px -20px 0;
+    padding: 16px 20px 4px;
+  }
+}
+@media (max-width: 600px) {
+  .settings-page-header {
+    margin: -16px -12px 0;
+    padding: 12px 12px 2px;
+  }
+}
+/* ProLayout 移动端（<768px）有固定 60px 顶栏，吸顶标题需让出位置 */
+@media (max-width: 767px) {
+  .settings-page-header {
+    top: 60px;
+  }
+  .settings-page-header .page-header-desc {
+    display: none;
+  }
+  .settings-page-content .ant-card {
+    scroll-margin-top: 150px;
+  }
+}

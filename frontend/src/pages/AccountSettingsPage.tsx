@@ -8,7 +8,7 @@
  * 改密成功 → 后端撤销所有 session → 清空本地会话 → 跳登录页重新登录。
  */
 import { useEffect } from 'react';
-import { Card, Form, Input, Button, Typography, App, Alert, Descriptions } from 'antd';
+import { Card, Form, Input, Button, App, Alert, Descriptions } from 'antd';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 
@@ -16,8 +16,8 @@ import { authApi } from '@/services/auth';
 import { useAuthStore } from '@/stores/authStore';
 import { ApiError } from '@/services/http';
 import { ErrorCodes } from '@/types/api';
+import { SettingsPage } from '@/components/SettingsPage';
 
-const { Title } = Typography;
 
 interface FormValues {
   oldPassword: string;
@@ -72,12 +72,9 @@ export function AccountSettingsPage() {
   });
 
   return (
-    <div style={{ maxWidth: 640 }}>
-      <Title level={4} style={{ marginBottom: 16 }}>
-        账号设置
-      </Title>
+    <SettingsPage title="账号设置" description="查看当前账号信息并修改登录密码" width={640}>
 
-      <Card title="账号信息" style={{ marginBottom: 16 }}>
+      <Card title="账号信息">
         <Descriptions column={1} size="small">
           <Descriptions.Item label="用户名">{username ?? '—'}</Descriptions.Item>
           <Descriptions.Item label="角色">{role === 'admin' ? '管理员' : '普通用户'}</Descriptions.Item>
@@ -142,6 +139,6 @@ export function AccountSettingsPage() {
           </Form.Item>
         </Form>
       </Card>
-    </div>
+    </SettingsPage>
   );
 }

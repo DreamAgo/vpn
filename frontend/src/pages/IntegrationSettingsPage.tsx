@@ -10,11 +10,14 @@ import {
   Modal,
   Space,
   Switch,
+  Tag,
   Typography,
   App,
 } from 'antd';
+import { SaveOutlined } from '@ant-design/icons';
 
 import { systemApi } from '@/services/auth';
+import { SettingsPage } from '@/components/SettingsPage';
 import type {
   IntegrationSettingsView,
   SecretUpdate,
@@ -180,13 +183,26 @@ export function IntegrationSettingsPage() {
 
   const desired = query.data?.desired;
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div>
-        <Typography.Title level={4} style={{ margin: '0 0 4px' }}>集成设置</Typography.Title>
-        <Typography.Text type="secondary">
-          管理飞书登录、审批和外部选项。秘密仅显示是否已设置，不会回显。
-        </Typography.Text>
-      </div>
+    <SettingsPage
+      title="集成设置"
+      description="管理飞书登录、审批和外部选项。密钥类配置只显示是否已设置，不会回显"
+      sections={[
+        { id: 'int-login', title: '飞书登录' },
+        { id: 'int-sync', title: '飞书用户状态同步' },
+        { id: 'int-approval', title: '飞书审批' },
+        { id: 'int-options', title: '审批外部选项' },
+      ]}
+      extra={<>
+        {dirty && <Tag color="warning" bordered={false} style={{ alignSelf: 'center' }}>有未保存的修改</Tag>}
+        <Button
+          type="primary"
+          icon={<SaveOutlined />}
+          loading={mutation.isPending}
+          disabled={subscriptionMutation.isPending || query.isLoading || query.isError || !query.data}
+          onClick={() => form.submit()}
+        >保存配置</Button>
+      </>}
+    >
       {query.data?.restartRequired && (
         <Alert type="warning" showIcon message="配置已保存但尚未应用，请点击全局“重启服务端”" />
       )}
@@ -211,7 +227,7 @@ export function IntegrationSettingsPage() {
         onFinish={submit}
         initialValues={{ loginEnabled: false, approvalEnabled: false }}
       >
-        <Card title="飞书登录" loading={query.isLoading}>
+        <Card id="int-login" title="飞书登录" loading={query.isLoading}>
           <Form.Item name="loginEnabled" label="启用飞书登录" valuePropName="checked">
             <Switch />
           </Form.Item>
@@ -231,7 +247,7 @@ export function IntegrationSettingsPage() {
           </Form.Item>
         </Card>
 
-        <Card title="飞书用户状态同步" style={{ marginTop: 16 }}>
+        <Card id="int-sync" title="飞书用户状态同步" style={{ marginTop: 16 }}>
           <Typography.Paragraph>
             只同步已绑定飞书的 VPN 账号；手动创建且未绑定的账号不受影响。可在用户管理中绑定用户、查看飞书状态和手动同步。
             冻结、离职、退出或未激活会限制登录并断开 VPN；恢复后仍受管理员禁用及审批有效期约束。
@@ -248,7 +264,7 @@ export function IntegrationSettingsPage() {
           </Typography.Paragraph>
         </Card>
 
-        <Card title="飞书审批" style={{ marginTop: 16 }}>
+        <Card id="int-approval" title="飞书审批" style={{ marginTop: 16 }}>
           <Form.Item name="approvalEnabled" label="启用飞书审批" valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="approvalCode" label="审批 Code"><Input /></Form.Item>
           <Form.Item name="groupControlId" label="用户组控件 ID"><Input /></Form.Item>
@@ -301,7 +317,7 @@ export function IntegrationSettingsPage() {
           </Space>
         </Card>
 
-        <Card title="审批外部选项" style={{ marginTop: 16 }}>
+        <Card id="int-options" title="审批外部选项" style={{ marginTop: 16 }}>
           <Typography.Paragraph type="secondary">Token 至少 32 个字符。</Typography.Paragraph>
           <SecretField formName="optionsToken" clearName="clearOptionsToken" label="外部选项 Token" isSet={desired?.externalOptions.tokenSet} />
         </Card>
@@ -325,7 +341,7 @@ export function IntegrationSettingsPage() {
           <Typography.Text type="secondary">保存不会自动重启或中断在线会话。</Typography.Text>
         </Space>
       </Form>
-    </Space>
+    </SettingsPage>
   );
 }
 
