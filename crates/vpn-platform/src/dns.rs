@@ -30,6 +30,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const WINDOWS_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 // 允许服务端最多 8 个上游依次故障切换（每个总预算 2 秒），另留 2 秒隧道开销。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
+// 接管失败时的重试退避上限：慢 WMI 主机上每次失败都要等满超时，不能每 5 秒重来。
+const APPLY_RETRY_MAX: Duration = Duration::from_secs(300);
 
 const OWNER: &str = "com.xeflow.yilian.vpn";
 
@@ -48,6 +50,8 @@ struct CommandSpec {
     args: Vec<String>,
     stdin: Option<String>,
     preflight: Option<CleanupCheck>,
+    /// Failure is logged but must not block the connection.
+    best_effort: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +219,9 @@ fn windows_interface_cleanup(ifindex: u32) -> CommandSpec {
     );
     command.stage = "重置 VPN 网卡 DNS";
     command.preflight = Some(CleanupCheck::Interface(ifindex));
+    // Static DNS on our own TUN only points into the tunnel and the lease overwrites it.
+    // NRPT (the global, leak-relevant state) stays mandatory.
+    command.best_effort = true;
     command
 }
 
@@ -293,6 +300,8 @@ async fn maintain_dns(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut active = false;
+    let mut apply_failures = 0u32;
+    let mut retry_at: Option<tokio::time::Instant> = None;
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = async {
@@ -305,14 +314,35 @@ async fn maintain_dns(
                 _ = shutdown.changed() => break,
                 _ = ticker.tick() => {}
             }
+            if !active && retry_at.is_some_and(|at| tokio::time::Instant::now() < at) {
+                continue;
+            }
             let healthy = tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
                 result = backend.probe() => result.is_ok(),
             };
             if healthy && !active {
-                backend.apply().await?;
-                active = true;
+                // 接管失败（apply 已自行回滚）只影响 DNS，不能拆掉已可用的隧道。
+                match backend.apply().await {
+                    Ok(()) => {
+                        active = true;
+                        apply_failures = 0;
+                        retry_at = None;
+                    }
+                    Err(error) => {
+                        apply_failures = apply_failures.saturating_add(1);
+                        let delay = apply_retry_delay(apply_failures);
+                        retry_at = Some(tokio::time::Instant::now() + delay);
+                        tracing::warn!(
+                            stage = "dns_apply",
+                            result = "failed",
+                            %error,
+                            retry_secs = delay.as_secs(),
+                            "接管系统 DNS 失败，隧道保持连接并沿用系统原有 DNS，稍后重试"
+                        );
+                    }
+                }
             } else if !healthy && active {
                 backend.restore().await?;
                 active = false;
@@ -330,6 +360,12 @@ async fn maintain_dns(
     // 错误退出也执行恢复；失败的 restore 会在这里再尝试一次。
     backend.restore().await?;
     outcome
+}
+
+fn apply_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(30)
+        .saturating_mul(1 << failures.saturating_sub(1).min(4))
+        .min(APPLY_RETRY_MAX)
 }
 
 async fn probe_dns(local_ip: Ipv4Addr, server: SocketAddr) -> Result<()> {
@@ -411,7 +447,7 @@ async fn run_commands(commands: Vec<CommandSpec>) -> Result<()> {
                         operation,
                         result = "skipped",
                         elapsed_ms = started.elapsed().as_millis(),
-                        "无遗留配置，跳过 DNS 清理命令"
+                        "无遗留配置或已原生处理，跳过 DNS 清理命令"
                     );
                     continue;
                 }
@@ -426,6 +462,7 @@ async fn run_commands(commands: Vec<CommandSpec>) -> Result<()> {
                 }
             }
         }
+        let best_effort = spec.best_effort;
         let result = run_command(spec).await;
         tracing::info!(
             stage = "dns_command",
@@ -438,7 +475,15 @@ async fn run_commands(commands: Vec<CommandSpec>) -> Result<()> {
             elapsed_ms = started.elapsed().as_millis(),
             "DNS 配置处理结束"
         );
-        result?;
+        match result {
+            Err(error) if best_effort => tracing::warn!(
+                stage = "dns_command",
+                operation,
+                %error,
+                "DNS 清理未完成，不影响连接，继续"
+            ),
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -537,6 +582,7 @@ fn cleanup_commands(platform: DnsPlatform, ifindex: u32, interface: &str) -> Vec
             program: "/usr/sbin/scutil",
             args: vec![],
             preflight: Some(CleanupCheck::MacosDynamicStore),
+            best_effort: false,
             stdin: Some(format!("remove State:/Network/Service/{OWNER}/DNS\nquit\n")),
         }],
         DnsPlatform::Windows => vec![
@@ -563,6 +609,7 @@ fn apply_commands(
             program: "/usr/sbin/scutil",
                 args: vec![],
                 preflight: None,
+                best_effort: false,
             stdin: Some(format!(
                     "d.init\nd.add ServerAddresses * {server}\nd.add InterfaceName {interface}\nd.add SearchOrder # 1\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchDomainsNoSearch # 1\nset State:/Network/Service/{OWNER}/DNS\nquit\n"
                 )),
@@ -578,6 +625,7 @@ fn spec<const N: usize>(program: &'static str, args: [&str; N]) -> CommandSpec {
         args: args.into_iter().map(str::to_string).collect(),
         preflight: None,
         stdin: None,
+        best_effort: false,
     }
 }
 
@@ -593,6 +641,7 @@ fn powershell(script: String) -> CommandSpec {
         ],
         preflight: None,
         stdin: None,
+        best_effort: false,
     }
 }
 
@@ -691,6 +740,27 @@ try {{
         assert!(error.len() < 4500);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn best_effort_failure_does_not_block_following_commands() {
+        let mut optional = spec("/bin/sh", ["-c", "exit 1"]);
+        optional.best_effort = true;
+        run_commands(vec![optional, spec("/bin/sh", ["-c", "exit 0"])])
+            .await
+            .unwrap();
+        assert!(run_commands(vec![spec("/bin/sh", ["-c", "exit 1"])])
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn only_windows_interface_reset_is_best_effort() {
+        let windows = cleanup_commands(DnsPlatform::Windows, 12, "12");
+        assert!(!windows[0].best_effort, "NRPT cleanup must stay mandatory");
+        assert!(windows[1].best_effort);
+        assert!(!cleanup_commands(DnsPlatform::Macos, 0, "")[0].best_effort);
+    }
+
     #[test]
     fn disabled_or_absent_policy_cleanup_only_removes_product_persistent_state() {
         assert!(stale_cleanup_commands(DnsPlatform::Linux, 7, "tun7").is_empty());
@@ -767,6 +837,7 @@ try {{
         events: tokio::sync::mpsc::UnboundedSender<&'static str>,
         active: bool,
         fail_restore_once: bool,
+        fail_apply: u32,
     }
 
     #[async_trait::async_trait]
@@ -779,8 +850,12 @@ try {{
             }
         }
         async fn apply(&mut self) -> Result<()> {
-            self.active = true;
             self.events.send("apply").unwrap();
+            if self.fail_apply > 0 {
+                self.fail_apply -= 1;
+                return Err(PlatformError::command("apply", "lease timeout"));
+            }
+            self.active = true;
             Ok(())
         }
         async fn restore(&mut self) -> Result<()> {
@@ -807,6 +882,7 @@ try {{
                 events,
                 active: false,
                 fail_restore_once: false,
+                fail_apply: 0,
             };
             maintain_dns(&mut backend, shutdown).await
         });
@@ -841,6 +917,7 @@ try {{
             events,
             active: false,
             fail_restore_once: true,
+            fail_apply: 0,
         };
         assert!(maintain_dns(&mut backend, shutdown).await.is_err());
         assert!(!backend.active);
@@ -849,6 +926,46 @@ try {{
             observed.push(event);
         }
         assert_eq!(observed, ["probe", "apply", "probe", "restore", "restore"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_apply_failure_keeps_tunnel_and_retries_with_backoff() {
+        let (health, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut log) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut backend = FakeDns {
+                health: rx,
+                events,
+                active: false,
+                fail_restore_once: false,
+                fail_apply: 2,
+            };
+            maintain_dns(&mut backend, shutdown).await
+        });
+        assert_eq!(log.recv().await, Some("probe"));
+        for backoff in [30, 60] {
+            health.send(true).unwrap();
+            assert_eq!(log.recv().await, Some("apply"));
+            let failed_at = tokio::time::Instant::now();
+            // The failure neither ends the task nor probes again before the backoff.
+            assert_eq!(log.recv().await, Some("probe"));
+            assert!(failed_at.elapsed() >= Duration::from_secs(backoff));
+        }
+        health.send(true).unwrap();
+        assert_eq!(log.recv().await, Some("apply"));
+        assert_eq!(log.recv().await, Some("probe"));
+        drop(stop);
+        assert_eq!(log.recv().await, Some("restore"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn dns_apply_retry_delay_is_capped() {
+        assert_eq!(apply_retry_delay(1), Duration::from_secs(30));
+        assert_eq!(apply_retry_delay(2), Duration::from_secs(60));
+        assert_eq!(apply_retry_delay(5), APPLY_RETRY_MAX);
+        assert_eq!(apply_retry_delay(u32::MAX), APPLY_RETRY_MAX);
     }
 
     #[tokio::test]
@@ -903,6 +1020,7 @@ try {{
         assert!(script.contains("DeleteSubKey($rule.Name, $false)"));
         assert!(script.contains("yilian-dns-lease:{0}:{1}"));
         assert!(script.contains("Global\\com.xeflow.yilian.vpn.dns"));
+        assert!(script.contains("[string]$key.GetValue('Comment') -ne 'com.xeflow.yilian.vpn'"));
         assert!(!script.contains("__IFINDEX__"));
         assert!(!script.contains("__SERVER__"));
         let cleanup = windows_policy_cleanup();

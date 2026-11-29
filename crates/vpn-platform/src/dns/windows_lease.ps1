@@ -21,6 +21,11 @@ try {
     if ($null -eq $base) { throw 'NRPT registry key is missing' }
     $key = $base.OpenSubKey($rule.Name)
     if ($null -eq $key) { throw 'Created NRPT rule is missing' }
+    # The client skips stale-rule cleanup unless it can read this marker natively.
+    if ([string]$key.GetValue('Comment') -ne 'com.xeflow.yilian.vpn') {
+        $key.Dispose()
+        throw 'Created NRPT rule lacks the owner marker'
+    }
     $values = @()
     try {
         foreach ($name in $key.GetValueNames()) {

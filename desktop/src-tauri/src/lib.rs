@@ -252,8 +252,13 @@ pub fn run() {
         .setup(|app| {
             status_events::start(app.handle().clone());
             // Windows GUI 以管理员身份运行；在页面登录请求之前恢复上次遗留 DNS。
+            // 失败不能阻止应用启动：每次连接前还会再清理一次，并在界面上报告错误。
             #[cfg(target_os = "windows")]
-            tauri::async_runtime::block_on(vpn_cli::daemon::cleanup_dns_before_connect())?;
+            if let Err(error) =
+                tauri::async_runtime::block_on(vpn_cli::daemon::cleanup_dns_before_connect())
+            {
+                tracing::warn!(stage = "dns_startup_cleanup", result = "failed", %error, "启动时清理遗留 DNS 失败，连接前将重试");
+            }
 
             // Windows:把随包分发的 wintun.dll 绝对路径告诉数据面(vpn-cli 据此显式 load),
             // 避免依赖工作目录搜索 DLL。dev / 未打包场景两处候选都不存在时,回退 tun 默认
