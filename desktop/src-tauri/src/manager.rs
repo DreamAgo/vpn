@@ -69,7 +69,8 @@ pub struct VpnManager {
     stop_requested: Mutex<Option<Arc<AtomicBool>>>,
     /// 监控转发与心跳任务的 supervisor；异常提前退出会写错误态。
     supervisor: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
-    /// 已确认的数据面清理失败必须保持 fail-closed，禁止后续误报断开成功。
+    /// 已确认的数据面清理失败必须 fail-closed，禁止后续误报断开成功；
+    /// 下次断开/连接时在旧任务已退出的前提下重新清理，成功后解除。
     cleanup_failure: Mutex<Option<String>>,
     /// 串行化连接/断开，防止托盘与窗口并发操作覆盖任务句柄。
     operation: Mutex<()>,
@@ -603,11 +604,56 @@ impl VpnManager {
         Ok(())
     }
 
+    /// 清理失败不能永久锁死客户端（macOS helper 常驻，否则只能重启电脑）。
+    ///
+    /// 旧数据面任务退出时 TUN 随之销毁，绑定在它上面的路由由系统一并删除；
+    /// 唯一可能残留的系统状态是 DNS，因此只需重新执行 DNS 清理。旧任务仍在
+    /// 运行时继续阻止，避免与新连接争用同一组路由。
+    async fn recover_cleanup_failure<F, Fut>(&self, retry_cleanup: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let Some(previous) = self.cleanup_failure.lock().await.clone() else {
+            return Ok(());
+        };
+        {
+            let mut supervisor = self.supervisor.lock().await;
+            if supervisor.as_ref().is_some_and(|task| !task.is_finished()) {
+                return Err(format!("{previous}；旧 VPN 任务仍未退出，暂不能重连"));
+            }
+            if let Some(task) = supervisor.take() {
+                // Already finished: reaping only collects the result.
+                if let Ok(Err(error)) | Err(error) = task.await.map_err(|e| e.to_string()) {
+                    tracing::warn!(error = %vpn_cli::error::redact_sensitive(&error), "旧 VPN 任务以清理失败结束，TUN 已销毁");
+                }
+            }
+        }
+        match retry_cleanup().await {
+            Ok(()) => {
+                *self.cleanup_failure.lock().await = None;
+                tracing::info!(
+                    stage = "cleanup_recovery",
+                    result = "succeeded",
+                    "旧连接已退出且 DNS 已重新清理，解除清理失败锁定"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(stage = "cleanup_recovery", result = "failed", error = %vpn_cli::error::redact_sensitive(&error), "重新清理 DNS 失败，继续阻止重连");
+                Err(format!("{previous}；重新清理 DNS 仍失败：{error}"))
+            }
+        }
+    }
+
     async fn stop_current(&self, reason: &str) -> Result<(), String> {
         let started = Instant::now();
-        if let Some(error) = self.cleanup_failure.lock().await.clone() {
-            return Err(error);
-        }
+        self.recover_cleanup_failure(|| async {
+            daemon::cleanup_dns_before_connect()
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await?;
         if let Some(requested) = self.stop_requested.lock().await.take() {
             requested.store(true, Ordering::Release);
         }
@@ -671,6 +717,53 @@ mod tests {
 
         manager.operation_epoch.fetch_add(1, Ordering::AcqRel);
         assert!(manager.ensure_generation(replacement_attempt).is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_is_cleared_once_old_task_exited_and_dns_cleanup_succeeds() {
+        let manager = VpnManager::new();
+        manager
+            .recover_cleanup_failure(|| async { panic!("no failure, no cleanup") })
+            .await
+            .unwrap();
+        *manager.cleanup_failure.lock().await = Some("路由清理失败".into());
+        // A finished task (TUN already dropped) is reaped, not treated as live.
+        let finished = tokio::spawn(async { Err::<(), String>("路由清理失败".into()) });
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        *manager.supervisor.lock().await = Some(finished);
+
+        let error = manager
+            .recover_cleanup_failure(|| async { Err("DNS 超时".to_string()) })
+            .await
+            .unwrap_err();
+        assert!(error.contains("路由清理失败") && error.contains("DNS 超时"));
+        assert!(manager.cleanup_failure.lock().await.is_some());
+
+        manager
+            .recover_cleanup_failure(|| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(manager.cleanup_failure.lock().await.is_none());
+        assert!(manager.supervisor.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_stays_while_old_task_is_running() {
+        let manager = VpnManager::new();
+        *manager.cleanup_failure.lock().await = Some("路由清理失败".into());
+        let running = tokio::spawn(std::future::pending::<Result<(), String>>());
+        *manager.supervisor.lock().await = Some(running);
+        let error = manager
+            .recover_cleanup_failure(|| async { panic!("must not clean while old task runs") })
+            .await
+            .unwrap_err();
+        assert!(error.contains("仍未退出"));
+        assert!(manager.cleanup_failure.lock().await.is_some());
+        let task = manager.supervisor.lock().await.take().unwrap();
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     #[test]
