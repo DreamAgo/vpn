@@ -15,3 +15,9 @@ export async function runBatch<T>(items: T[], task: (item: T) => Promise<unknown
   }
   return { ok, failed };
 }
+
+/** 确认框里列出批量操作对象：超过 max 个时显示「等 N 个」。 */
+export function nameList(names: string[], max = 8): string {
+  const shown = names.slice(0, max).join('、');
+  return names.length > max ? `${shown} 等 ${names.length} 个` : shown;
+}

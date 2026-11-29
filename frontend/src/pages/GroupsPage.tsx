@@ -23,7 +23,7 @@ import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
 import { RouteTags } from '@/components/list/RouteTags';
 import { DateTime } from '@/components/list/cells';
-import { useUrlFilters } from '@/hooks/useUrlFilters';
+import { useClampPage, useUrlFilters } from '@/hooks/useUrlFilters';
 import { cidrMatches } from '@/utils/cidr';
 
 const { Text } = Typography;
@@ -64,6 +64,7 @@ export function GroupsPage() {
       return true;
     });
   }, [groups.data, values]);
+  useClampPage(filters, groups.isPending ? undefined : rows.length);
 
   const openCreate = () => { setEditing(null); setModalOpen(true); };
   const openEdit = (g: UserGroupDto) => { setEditing(g); setModalOpen(true); };

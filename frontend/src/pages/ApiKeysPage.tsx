@@ -21,7 +21,7 @@ import { PageHeader } from '@/components/PageHeader';
 import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
 import { RelativeTime } from '@/components/list/cells';
-import { useUrlFilters } from '@/hooks/useUrlFilters';
+import { useClampPage, useUrlFilters } from '@/hooks/useUrlFilters';
 import { useNow } from '@/hooks/useNow';
 import type { ApiKeyDto, CreateApiKeyResponse } from '@/types/api';
 
@@ -55,6 +55,7 @@ export function ApiKeysPage() {
       return true;
     });
   }, [keysQuery.data, values, now]);
+  useClampPage(filters, keysQuery.isPending ? undefined : rows.length);
   const fields: FilterField[] = [
     { kind: 'search', key: 'q', placeholder: '搜索名称 / ID / 权限范围' },
     { kind: 'select', key: 'status', label: '状态', options: [{ value: 'active', label: '启用' }, { value: 'revoked', label: '已吊销' }] },

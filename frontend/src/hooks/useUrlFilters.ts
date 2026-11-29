@@ -5,7 +5,7 @@
  * - 修改任一筛选条件会把页码重置为 1；
  * - 只保存字符串，数值/布尔由调用方按需转换（见 numParam / boolParam）。
  */
-import { useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
 export type FilterValues = Record<string, string | undefined>;
@@ -25,6 +25,8 @@ export interface UrlFilters {
   setSort: (sort?: string, dir?: 'asc' | 'desc') => void;
   /** 当前有效筛选条件数。 */
   activeCount: number;
+  /** 每次 reset() 递增；输入框据此丢弃防抖中尚未提交的内容。 */
+  resetCount: number;
 }
 
 const RESERVED = new Set(['page', 'pageSize', 'sort', 'dir']);
@@ -64,7 +66,9 @@ export function useUrlFilters(defaultPageSize = 20, ignoreForCount: string[] = [
     [setParams],
   );
 
+  const [resetCount, setResetCount] = useState(0);
   const reset = useCallback(() => {
+    setResetCount((n) => n + 1);
     setParams(
       (prev) => {
         const next = new URLSearchParams();
@@ -118,7 +122,7 @@ export function useUrlFilters(defaultPageSize = 20, ignoreForCount: string[] = [
   const ignore = useMemo(() => new Set(ignoreForCount), [ignoreForCount]);
   const activeCount = Object.keys(values).filter((key) => !ignore.has(key)).length;
 
-  return { values, page, pageSize, sort, dir, set, reset, setPage, setSort, activeCount };
+  return { values, page, pageSize, sort, dir, set, reset, setPage, setSort, activeCount, resetCount };
 }
 
 export function numParam(value: string | undefined): number | undefined {
@@ -134,4 +138,22 @@ export function sortOrderOf(
 ): 'ascend' | 'descend' | null {
   if (filters.sort !== column) return null;
   return filters.dir === 'asc' ? 'ascend' : 'descend';
+}
+
+/**
+ * 删除 / 批量操作后总数变少时，当前页可能超出最后一页而显示空列表；
+ * 此时自动回到最后一页。total 未知（加载中）时不处理。
+ */
+export function useClampPage(filters: Pick<UrlFilters, 'page' | 'pageSize' | 'setPage'>, total: number | undefined) {
+  const { page, pageSize, setPage } = filters;
+  useEffect(() => {
+    if (total === undefined || page <= 1) return;
+    const last = Math.max(1, Math.ceil(total / pageSize));
+    if (page > last) setPage(last);
+  }, [total, page, pageSize, setPage]);
+}
+
+/** 筛选 / 排序条件的签名（不含分页），用于在条件变化时清空已选行。 */
+export function filterSignature(filters: Pick<UrlFilters, 'values' | 'sort' | 'dir'>): string {
+  return JSON.stringify([filters.values, filters.sort ?? null, filters.dir ?? null]);
 }

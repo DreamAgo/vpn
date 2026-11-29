@@ -601,24 +601,11 @@ impl SqlitePeerRepository {
             qb.push(" ESCAPE '\\'");
         }
 
-        if let Some(gateway_id) = super::non_empty(&filter.gateway_id) {
-            // 与 Cluster::fill_gateway_status 的判定一致：远程租约有效 → 远程网关；
-            // 无远程租约且本地租约有效 → 内置网关（"local"）。
+        if let Some(ids) = &filter.peer_ids {
             clause(qb);
-            qb.push("p.status = 'online' AND ");
-            if gateway_id == crate::cluster::BUILTIN {
-                qb.push("NOT EXISTS (SELECT 1 FROM cluster_remote_leases r WHERE r.vpn_ip = p.vpn_ip) AND EXISTS (SELECT 1 FROM cluster_local_leases l WHERE l.vpn_ip = p.vpn_ip AND l.peer_id = p.id AND l.public_key = p.wg_public_key AND l.client_until > ");
-                qb.push_bind(filter.now_ms);
-                qb.push(")");
-            } else {
-                qb.push("EXISTS (SELECT 1 FROM cluster_remote_leases r WHERE r.vpn_ip = p.vpn_ip AND r.peer_id = p.id AND r.public_key = p.wg_public_key AND r.draining = 0 AND r.issued_until > ");
-                qb.push_bind(filter.now_ms);
-                qb.push(" AND r.client_until > ");
-                qb.push_bind(filter.now_ms);
-                qb.push(" AND r.gateway_id = ");
-                qb.push_bind(gateway_id.to_string());
-                qb.push(")");
-            }
+            qb.push("p.id IN (SELECT value FROM json_each(");
+            qb.push_bind(serde_json::json!(ids).to_string());
+            qb.push("))");
         }
 
         for (column, op, value) in [
@@ -668,7 +655,12 @@ impl AdminPeerOrder {
             Self::CreatedAt => ("p.created_at", SortDir::Desc),
             Self::DeviceName => ("p.device_name", SortDir::Asc),
             Self::Username => ("u.username", SortDir::Asc),
-            Self::VpnIp => ("p.vpn_ip", SortDir::Asc),
+            // 按 IPv4 数值排序（字符串排序会把 10.8.0.100 排在 10.8.0.11 前）；
+            // vpn_ip 由服务端以标准点分格式写入，可安全转成 JSON 数组求值。
+            Self::VpnIp => (
+                "(SELECT SUM(value << (8 * (3 - key))) FROM json_each('[' || replace(p.vpn_ip, '.', ',') || ']'))",
+                SortDir::Asc,
+            ),
         };
         let dir = dir.unwrap_or(default_dir).sql();
         format!("({column} IS NULL) ASC, {column} {dir}, p.id {dir}")
@@ -689,13 +681,12 @@ pub struct AdminPeerFilter {
     pub site_gateway: Option<String>,
     pub os: Option<String>,
     pub client_version: Option<String>,
-    pub gateway_id: Option<String>,
+    /// 只保留这些节点（按集群当前网关筛选时由集群解析）；None 表示不限
+    pub peer_ids: Option<Vec<String>>,
     pub last_seen_from: Option<i64>,
     pub last_seen_to: Option<i64>,
     pub created_from: Option<i64>,
     pub created_to: Option<i64>,
-    /// 判定租约是否有效的当前时刻（unix ms）
-    pub now_ms: i64,
     pub order_by: AdminPeerOrder,
     pub order_dir: Option<SortDir>,
     pub page: u32,
@@ -712,12 +703,11 @@ impl Default for AdminPeerFilter {
             site_gateway: None,
             os: None,
             client_version: None,
-            gateway_id: None,
+            peer_ids: None,
             last_seen_from: None,
             last_seen_to: None,
             created_from: None,
             created_to: None,
-            now_ms: 0,
             order_by: AdminPeerOrder::LastSeenAt,
             order_dir: None,
             page: 1,
@@ -1011,6 +1001,46 @@ mod tests {
         assert_eq!(rows[0].email, "a@e.com");
         assert_eq!(rows[0].device_name, "MBP");
         assert_eq!(repo.count_admin(&admin_filter_default()).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_admin_sorts_vpn_ip_numerically() {
+        let repo = SqlitePeerRepository::new(setup_pool().await);
+        for (id, ip) in [
+            ("p1", "10.8.0.100"),
+            ("p2", "10.8.0.9"),
+            ("p3", "10.8.1.2"),
+            ("p4", "10.8.0.11"),
+        ] {
+            repo.insert(id, "user-1", id, &format!("PK-{id}"), ip, None, None, "")
+                .await
+                .unwrap();
+        }
+        let mut f = admin_filter_default();
+        f.order_by = AdminPeerOrder::VpnIp;
+        let ips: Vec<String> = repo
+            .list_admin(&f)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.vpn_ip)
+            .collect();
+        assert_eq!(ips, ["10.8.0.9", "10.8.0.11", "10.8.0.100", "10.8.1.2"]);
+        f.order_dir = Some(SortDir::Desc);
+        let ips: Vec<String> = repo
+            .list_admin(&f)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.vpn_ip)
+            .collect();
+        assert_eq!(ips, ["10.8.1.2", "10.8.0.100", "10.8.0.11", "10.8.0.9"]);
+
+        // 按节点集合筛选（集群当前网关筛选的落地方式）。
+        f.peer_ids = Some(vec!["p2".into(), "p3".into()]);
+        assert_eq!(repo.count_admin(&f).await.unwrap(), 2);
+        f.peer_ids = Some(vec![]);
+        assert_eq!(repo.count_admin(&f).await.unwrap(), 0);
     }
 
     #[tokio::test]

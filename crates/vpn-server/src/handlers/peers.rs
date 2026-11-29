@@ -186,7 +186,18 @@ pub async fn list_admin_peers(
     Query(query): Query<AdminPeerQuery>,
 ) -> Result<Json<ApiResponse<Page<AdminPeerView>>>, ApiError> {
     let svc = state.peer_service()?;
-    let mut page = svc.list_admin_peers(&query).await?;
+    // 按当前网关筛选需要集群运行时判定（用户状态、飞书封禁、网关授权与切换确认），
+    // 与列表「当前网关」列使用同一套规则；未启用集群时没有任何节点连接远程网关。
+    let gateway_peers = match query.gateway_id.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => Some(match &state.cluster {
+            Some(cluster) => cluster.peer_ids_on_gateway(id).await?,
+            None => Vec::new(),
+        }),
+        _ => None,
+    };
+    let mut page = svc
+        .list_admin_peers_in(&query, gateway_peers.as_deref())
+        .await?;
     if let Some(cluster) = &state.cluster {
         cluster.fill_gateway_status(&mut page.items).await?;
     }

@@ -140,10 +140,9 @@ kbd,
   border-bottom-color: var(--line) !important;
 }
 
+/* 只固定表格容器底色；单元格交给 antd token（rowHoverBg 等），否则行悬停 / 选中高亮会被覆盖。 */
 .ant-table,
-.ant-table-container,
-.ant-table-cell,
-.ant-table-tbody > tr > td {
+.ant-table-container {
   background: var(--card) !important;
 }
 

@@ -41,8 +41,8 @@ import { PageHeader } from '@/components/PageHeader';
 import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
 import { DateTime, Identity, RelativeTime } from '@/components/list/cells';
-import { runBatch } from '@/utils/batch';
-import { numParam, sortOrderOf, useUrlFilters, type FilterValues } from '@/hooks/useUrlFilters';
+import { nameList, runBatch } from '@/utils/batch';
+import { filterSignature, numParam, sortOrderOf, useClampPage, useUrlFilters, type FilterValues } from '@/hooks/useUrlFilters';
 import { useNow } from '@/hooks/useNow';
 
 const { Text } = Typography;
@@ -194,7 +194,7 @@ function UserDetailDrawer({
   onSaved: () => void;
   actions: (user: UserDto) => MenuProps['items'];
 }) {
-  const now = useNow(1000);
+  const now = useNow(1000, user !== null);
   return (
     <Drawer
       title={user ? <Identity name={user.username} sub={user.email} /> : '用户详情'}
@@ -285,7 +285,18 @@ export function UsersPage() {
   const now = useNow();
 
   const [selected, setSelected] = useState<UserDto[]>([]);
-  const [detailId, setDetailId] = useState<string | null>(null);
+  // 筛选 / 排序变化后清空已选，避免批量操作作用到已不在列表中的用户（翻页保留）。
+  const signature = filterSignature(filters);
+  const [selectionScope, setSelectionScope] = useState(signature);
+  if (selectionScope !== signature) {
+    setSelectionScope(signature);
+    setSelected([]);
+  }
+  // 打开时的记录快照：用户因操作后不再符合筛选、离开当前页时，抽屉仍可继续查看。
+  const [detailSnapshot, setDetailSnapshot] = useState<UserDto | null>(null);
+  const detailId = detailSnapshot?.id ?? null;
+  const openDetail = (user: UserDto) => setDetailSnapshot(user);
+  const closeDetail = () => setDetailSnapshot(null);
   const [feishuUser, setFeishuUser] = useState<UserDto | null>(null);
   const [feishuSyncing, setFeishuSyncing] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -331,9 +342,10 @@ export function UsersPage() {
     void queryClient.invalidateQueries({ queryKey: ['groups'] });
   };
   const detailUser = useMemo(
-    () => list.data?.items.find((u) => u.id === detailId) ?? null,
-    [list.data, detailId],
+    () => (detailId ? list.data?.items.find((u) => u.id === detailId) ?? detailSnapshot : null),
+    [list.data, detailId, detailSnapshot],
   );
+  useClampPage(filters, list.data?.total);
 
   const syncFeishu = async (user: UserDto) => {
     setFeishuSyncing(true);
@@ -361,7 +373,8 @@ export function UsersPage() {
   const toggleStatus = async (user: UserDto) => {
     const next = user.status === 'active' ? 'disabled' : 'active';
     try {
-      await usersApi.updateUser(user.id, { status: next });
+      const updated = await usersApi.updateUser(user.id, { status: next });
+      setDetailSnapshot((snap) => (snap?.id === user.id ? { ...snap, status: updated.status } : snap));
       message.success(next === 'active' ? '已启用用户' : '已禁用用户，其会话已全部注销');
       refresh();
     } catch (err) {
@@ -378,7 +391,7 @@ export function UsersPage() {
       try {
         await usersApi.deleteUser(user.id);
         message.success('已删除用户');
-        if (detailId === user.id) setDetailId(null);
+        if (detailId === user.id) closeDetail();
         refresh();
       } catch (err) {
         message.error(describeError(err, '删除失败'));
@@ -404,9 +417,9 @@ export function UsersPage() {
     const label = { enable: '启用', disable: '禁用', delete: '删除' }[kind];
     modal.confirm({
       title: `${label} ${targets.length} 个用户？`,
-      content: kind === 'delete'
-        ? `将删除：${targets.map((u) => u.username).join('、')}。删除后不可恢复。`
-        : kind === 'disable' ? '禁用后这些用户的会话会全部注销，终端无法再接入。' : undefined,
+      content: `${label}：${nameList(targets.map((u) => u.username))}。${
+        kind === 'delete' ? '删除后不可恢复。'
+          : kind === 'disable' ? '禁用后这些用户的会话会全部注销，终端无法再接入。' : ''}`,
       okText: label,
       okButtonProps: kind === 'delete' ? { danger: true } : undefined,
       onOk: async () => {
@@ -456,7 +469,7 @@ export function UsersPage() {
         <Identity
           name={user.username}
           muted={user.status !== 'active'}
-          onClick={() => setDetailId(user.id)}
+          onClick={() => openDetail(user)}
           sub={<>{user.role === 'admin' && <Tag color="purple" bordered={false} style={{ marginInlineEnd: 4, fontSize: 11, lineHeight: '16px' }}>管理员</Tag>}{user.email}</>}
         />
       ),
@@ -499,7 +512,7 @@ export function UsersPage() {
       fixed: 'right',
       render: (_, user) => (
         <Space size={0}>
-          <Button type="link" size="small" onClick={() => setDetailId(user.id)}>详情</Button>
+          <Button type="link" size="small" onClick={() => openDetail(user)}>详情</Button>
           <Dropdown trigger={['click']} menu={{ items: rowActions(user) }}>
             <Button type="text" size="small" aria-label={`更多操作：${user.username}`} icon={<MoreOutlined />} />
           </Dropdown>
@@ -597,7 +610,7 @@ export function UsersPage() {
       <UserDetailDrawer
         user={detailUser}
         groups={groups}
-        onClose={() => setDetailId(null)}
+        onClose={closeDetail}
         onSaved={refresh}
         actions={rowActions}
       />

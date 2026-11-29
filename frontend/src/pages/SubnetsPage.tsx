@@ -20,7 +20,7 @@ import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
 import { RouteTags } from '@/components/list/RouteTags';
 import { DateTime } from '@/components/list/cells';
-import { useUrlFilters } from '@/hooks/useUrlFilters';
+import { useClampPage, useUrlFilters } from '@/hooks/useUrlFilters';
 
 const { Text } = Typography;
 
@@ -65,6 +65,7 @@ export function SubnetsPage() {
       return true;
     });
   }, [subnetsQuery.data, values]);
+  useClampPage(filters, subnetsQuery.isPending ? undefined : rows.length);
 
   useEffect(() => {
     if (modalOpen) {

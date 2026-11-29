@@ -8,7 +8,7 @@ import { PageHeader } from '@/components/PageHeader';
 import { EmptyStateWithAction } from '@/components/EmptyStateWithAction';
 import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
-import { numParam, useUrlFilters } from '@/hooks/useUrlFilters';
+import { numParam, useClampPage, useUrlFilters } from '@/hooks/useUrlFilters';
 import { auditApi, auditActionLabels as labels } from '@/services/audit';
 import type { AuditLogDto, AuditLogQuery } from '@/types/api';
 
@@ -82,6 +82,7 @@ export function AuditLogsPage() {
     queryFn: () => auditApi.listAuditLogs({ ...query, page, pageSize }),
     placeholderData: keepPreviousData,
   });
+  useClampPage(filters, list.data?.total);
   const health = useQuery({ queryKey: ['audit-health'], queryFn: auditApi.health, refetchInterval: 60_000 });
   const healthWarning = health.isError
     ? '无法读取审计健康状态'

@@ -64,11 +64,13 @@ function DebouncedSearch({
   value,
   placeholder,
   width,
+  resetCount,
   onCommit,
 }: {
   value?: string;
   placeholder: string;
   width?: number;
+  resetCount: number;
   onCommit: (value: string) => void;
 }) {
   const [text, setText] = useState(value ?? '');
@@ -79,11 +81,22 @@ function DebouncedSearch({
     setSynced(value);
     if ((value ?? '') !== committed) setText(value ?? '');
   }
+  // 重置时即使关键字本来就为空，也要清掉正在输入、尚未提交的文字。
+  const [seenReset, setSeenReset] = useState(resetCount);
+  if (resetCount !== seenReset) {
+    setSeenReset(resetCount);
+    setText(value ?? '');
+  }
 
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const commitRef = useRef(onCommit);
+  // URL 中的最新值；防抖期间若被外部改动（重置、移除标签），放弃这次待提交的输入。
+  const latestValue = useRef(value);
+  const latestReset = useRef(resetCount);
   useEffect(() => {
     commitRef.current = onCommit;
+    latestValue.current = value;
+    latestReset.current = resetCount;
   });
   useEffect(() => () => {
     if (timer.current) clearTimeout(timer.current);
@@ -96,7 +109,12 @@ function DebouncedSearch({
   const schedule = (next: string) => {
     setText(next);
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => commit(next.trim()), 350);
+    const base = value;
+    const baseReset = resetCount;
+    timer.current = setTimeout(() => {
+      if (latestValue.current !== base || latestReset.current !== baseReset) return;
+      commit(next.trim());
+    }, 350);
   };
 
   return (
@@ -222,6 +240,7 @@ export function FilterBar({ filters, fields, extra }: Props) {
             value={values[field.key]}
             placeholder={field.placeholder}
             width={field.width}
+            resetCount={filters.resetCount}
             onCommit={(v) => set({ [field.key]: v })}
           />
         );

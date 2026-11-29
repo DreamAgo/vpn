@@ -1268,6 +1268,16 @@ impl PeerService {
         &self,
         query: &vpn_api_types::peer::AdminPeerQuery,
     ) -> Result<vpn_api_types::Page<vpn_api_types::peer::AdminPeerView>> {
+        self.list_admin_peers_in(query, None).await
+    }
+
+    /// 同 [`Self::list_admin_peers`]，`peer_ids` 为 Some 时只返回这些节点
+    /// （按集群当前网关筛选时由调用方解析出的节点集合）。
+    pub async fn list_admin_peers_in(
+        &self,
+        query: &vpn_api_types::peer::AdminPeerQuery,
+        peer_ids: Option<&[String]>,
+    ) -> Result<vpn_api_types::Page<vpn_api_types::peer::AdminPeerView>> {
         use crate::repositories::{
             peer_repo_sqlite::{AdminPeerFilter, AdminPeerOrder},
             SortDir,
@@ -1282,12 +1292,11 @@ impl PeerService {
             site_gateway: query.site_gateway.clone(),
             os: query.os.clone(),
             client_version: query.client_version.clone(),
-            gateway_id: query.gateway_id.clone(),
+            peer_ids: peer_ids.map(<[String]>::to_vec),
             last_seen_from: query.last_seen_from,
             last_seen_to: query.last_seen_to,
             created_from: query.created_from,
             created_to: query.created_to,
-            now_ms: chrono::Utc::now().timestamp_millis(),
             order_by: AdminPeerOrder::parse(query.order_by.as_deref()),
             order_dir: SortDir::parse(query.order_dir.as_deref()),
             page,

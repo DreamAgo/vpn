@@ -37,8 +37,8 @@ import { PageHeader } from '@/components/PageHeader';
 import { FilterBar, type FilterField } from '@/components/list/FilterBar';
 import { ListCard } from '@/components/list/ListCard';
 import { DateTime, RelativeTime } from '@/components/list/cells';
-import { runBatch } from '@/utils/batch';
-import { numParam, sortOrderOf, useUrlFilters, type FilterValues } from '@/hooks/useUrlFilters';
+import { nameList, runBatch } from '@/utils/batch';
+import { filterSignature, numParam, sortOrderOf, useClampPage, useUrlFilters, type FilterValues } from '@/hooks/useUrlFilters';
 
 const { Text } = Typography;
 
@@ -115,7 +115,18 @@ export function PeersPage() {
   const { values, page, pageSize } = filters;
 
   const [selected, setSelected] = useState<AdminPeerView[]>([]);
-  const [detailId, setDetailId] = useState<string | null>(null);
+  // 筛选 / 排序变化后清空已选，避免批量操作作用到已不在列表中的节点（翻页保留）。
+  const signature = filterSignature(filters);
+  const [selectionScope, setSelectionScope] = useState(signature);
+  if (selectionScope !== signature) {
+    setSelectionScope(signature);
+    setSelected([]);
+  }
+  // 打开时的记录快照：节点离开当前页（筛选 / 轮询刷新）时抽屉仍可继续查看。
+  const [detailSnapshot, setDetailSnapshot] = useState<AdminPeerView | null>(null);
+  const detailId = detailSnapshot?.id ?? null;
+  const openDetail = (peer: AdminPeerView) => setDetailSnapshot(peer);
+  const closeDetail = () => setDetailSnapshot(null);
   const [editRoutes, setEditRoutes] = useState<AdminPeerView | null>(null);
   const [showGateways, setShowGateways] = useState(false);
   const [editGateway, setEditGateway] = useState<AdminPeerView | null>(null);
@@ -161,7 +172,11 @@ export function PeersPage() {
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['peers'] });
   };
-  const detail = useMemo(() => list.data?.items.find((p) => p.id === detailId) ?? null, [list.data, detailId]);
+  const detail = useMemo(
+    () => (detailId ? list.data?.items.find((p) => p.id === detailId) ?? detailSnapshot : null),
+    [list.data, detailId, detailSnapshot],
+  );
+  useClampPage(filters, list.data?.total);
 
   const confirmForceRemove = (peer: AdminPeerView) => modal.confirm({
     title: `强制下线「${peer.deviceName}」？`,
@@ -169,7 +184,12 @@ export function PeersPage() {
     okText: '强制下线',
     okButtonProps: { danger: true },
     onOk: async () => {
-      try { await peersApi.forceRemovePeer(peer.id); message.success('已强制下线节点'); refresh(); }
+      try {
+        await peersApi.forceRemovePeer(peer.id);
+        setDetailSnapshot((snap) => (snap?.id === peer.id ? { ...snap, status: 'force_removed' } : snap));
+        message.success('已强制下线节点');
+        refresh();
+      }
       catch (err) { message.error(describeError(err, '强制下线失败')); }
     },
   });
@@ -183,7 +203,7 @@ export function PeersPage() {
       try {
         await peersApi.purgePeer(peer.id);
         message.success('已彻底删除节点并回收 IP');
-        if (detailId === peer.id) setDetailId(null);
+        if (detailId === peer.id) closeDetail();
         refresh();
       } catch (err) { message.error(describeError(err, '彻底删除失败')); }
     },
@@ -204,8 +224,8 @@ export function PeersPage() {
     modal.confirm({
       title: `${label} ${targets.length} 个节点？`,
       content: kind === 'purge'
-        ? `将摘除隧道、删除记录并回收 IP，不可恢复：${targets.map((p) => p.deviceName).join('、')}`
-        : `将立即撤销接入：${targets.map((p) => p.deviceName).join('、')}`,
+        ? `将摘除隧道、删除记录并回收 IP，不可恢复：${nameList(targets.map((p) => p.deviceName))}`
+        : `将立即撤销接入：${nameList(targets.map((p) => p.deviceName))}`,
       okText: label,
       okButtonProps: { danger: true },
       onOk: async () => {
@@ -260,7 +280,7 @@ export function PeersPage() {
       width: 200,
       render: (_, peer) => (
         <div className="cell-stack">
-          <a className="cell-identity-name" onClick={() => setDetailId(peer.id)}>{peer.deviceName}</a>
+          <a className="cell-identity-name" onClick={() => openDetail(peer)}>{peer.deviceName}</a>
           <span className="cell-muted">{peer.osInfo ?? '未知系统'}</span>
         </div>
       ),
@@ -361,7 +381,7 @@ export function PeersPage() {
       fixed: 'right',
       render: (_, peer) => (
         <Space size={0}>
-          <Button type="link" size="small" onClick={() => setDetailId(peer.id)}>详情</Button>
+          <Button type="link" size="small" onClick={() => openDetail(peer)}>详情</Button>
           <Dropdown trigger={['click']} menu={{ items: rowActions(peer) }}>
             <Button type="text" size="small" aria-label={`更多操作：${peer.deviceName}`} icon={<MoreOutlined />} />
           </Dropdown>
@@ -461,7 +481,7 @@ export function PeersPage() {
         title={detail ? detail.deviceName : '节点详情'}
         width={560}
         open={detail !== null}
-        onClose={() => setDetailId(null)}
+        onClose={closeDetail}
         extra={detail && (
           <Dropdown trigger={['click']} menu={{ items: rowActions(detail) }}>
             <Button icon={<MoreOutlined />}>操作</Button>
