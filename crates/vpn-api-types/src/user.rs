@@ -31,6 +31,12 @@ pub struct UserDto {
     pub approval_grants: Vec<UserApprovalGrantDto>,
     #[serde(default)]
     pub feishu_bindings: Vec<FeishuBindingDto>,
+    /// 已注册且未删除/强制下线的终端数（仅列表接口填充）。
+    #[serde(default)]
+    pub device_count: i64,
+    /// 当前在线终端数（仅列表接口填充）。
+    #[serde(default)]
+    pub online_device_count: i64,
     pub created_at: i64,
 }
 
@@ -67,7 +73,9 @@ pub struct CreateUserResponse {
 }
 
 /// 用户列表查询参数（GET /admin/users 的 query string）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 所有筛选条件均为可选且按 AND 组合；时间参数为 unix ms（含边界）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListUsersQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
@@ -82,6 +90,42 @@ pub struct ListUsersQuery {
     /// 排序字段，默认 created_at
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_by: Option<String>,
+    /// 排序方向："asc" | "desc"（缺省按排序字段的默认方向）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_dir: Option<String>,
+    /// 角色："admin" | "user"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// 所属人工分组 id；传 "none" 表示未分组用户
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// 访问模式："legacy" | "approval_required"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    /// 审批授权："active"（存在未到期授权）| "expired"（仅有已到期授权）| "none"（无授权）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    /// 飞书绑定："bound" | "unbound"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<String>,
+    /// 终端在线情况："online"（至少一台在线）| "offline"（无在线终端）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<String>,
+    /// 创建时间起（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_from: Option<i64>,
+    /// 创建时间止（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_to: Option<i64>,
+    /// 最后登录时间起（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_login_from: Option<i64>,
+    /// 最后登录时间止（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_login_to: Option<i64>,
+    /// 只看从未登录的用户
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never_logged_in: Option<bool>,
 }
 
 /// 更新用户请求（PATCH）。支持改 status（禁用/启用）与 max_devices（终端上限），

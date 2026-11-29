@@ -1,8 +1,14 @@
-import { useMemo, useRef, useState } from 'react';
-import { Alert, App, Button, DatePicker, Descriptions, Input, Select, Space, Table, Tag, Typography } from 'antd';
-import { ProTable, type ActionType, type ProColumns } from '@ant-design/pro-components';
-import { useSearchParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { Alert, App, Button, Descriptions, Space, Table, Tag, Typography } from 'antd';
+import type { TableColumnsType } from 'antd';
+import { DownloadOutlined } from '@ant-design/icons';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import dayjs from 'dayjs';
+import { PageHeader } from '@/components/PageHeader';
+import { EmptyStateWithAction } from '@/components/EmptyStateWithAction';
+import { FilterBar, type FilterField } from '@/components/list/FilterBar';
+import { ListCard } from '@/components/list/ListCard';
+import { numParam, useClampPage, useUrlFilters } from '@/hooks/useUrlFilters';
 import { auditApi, auditActionLabels as labels } from '@/services/audit';
 import type { AuditLogDto, AuditLogQuery } from '@/types/api';
 
@@ -50,78 +56,148 @@ function csvCell(value: unknown): string {
   return `"${text.replaceAll('"','""')}"`;
 }
 
+const CATEGORY_OPTIONS = [
+  ['login', '登录'], ['user', '用户'], ['group', '用户组'], ['peer', '节点'], ['network', '网络/DNS'],
+  ['subnet', '网段组'], ['api_key', 'API 密钥'], ['backup', '备份'], ['notification', '通知'],
+  ['integration', '集成'], ['cluster', '集群'], ['system', '系统'],
+].map(([value, label]) => ({ value, label }));
+
+const DAY = 86_400_000;
+
 export function AuditLogsPage() {
   const { message } = App.useApp();
-  const [params,setParams] = useSearchParams();
-  const actionRef = useRef<ActionType>(null);
-  const [healthWarning,setHealthWarning] = useState<string>();
-  const [exporting,setExporting] = useState(false);
-  const [defaults] = useState(()=>({from:dayjs().subtract(7,'day').startOf('day').valueOf(),to:dayjs().endOf('day').valueOf()}));
-  const query: AuditLogQuery = useMemo(()=>({
-    from:Number(params.get('from')) || defaults.from, to:Number(params.get('to')) || defaults.to,
-    action:params.get('action') || undefined, username:params.get('username') || undefined,
-    userId:params.get('userId') || undefined, resource:params.get('resource') || undefined,
-    outcome:params.get('outcome') || undefined, category:params.get('category') || undefined,
-  }),[params,defaults]);
-  const filter = (values: Record<string,string|undefined>) => {
-    const next = new URLSearchParams(params);
-    for (const [key,value] of Object.entries(values)) {if(value) next.set(key,value);else next.delete(key);}
-    setParams(next,{replace:true});
-  };
-  const columns: ProColumns<AuditLogDto>[] = [
-    {title:'时间',dataIndex:'createdAt',width:180,render:(_,r)=>dayjs(r.createdAt).format('YYYY-MM-DD HH:mm:ss')},
-    {title:'操作者',dataIndex:'username',render:(_,r)=>r.username ?? r.userId ?? '未识别'},
-    {title:'操作',dataIndex:'action',render:(_,r)=><span title={r.action}>{labels[r.action] ?? r.action}</span>},
-    {title:'目标',dataIndex:'resource',ellipsis:true},
-    {title:'来源 IP',dataIndex:'ipAddr'},
-    {title:'次数',width:70,render:(_,r)=>String(metadata(r).occurrences ?? 1)},
-    {title:'结果',render:(_,r)=><Tag color={outcome(r)==='失败'?'error':outcome(r)==='历史记录未提供'?'default':'success'}>{outcome(r)}</Tag>},
+  const filters = useUrlFilters(20);
+  const { values, page, pageSize } = filters;
+  const [exporting, setExporting] = useState(false);
+
+  const query: AuditLogQuery = useMemo(() => ({
+    from: numParam(values.from), to: numParam(values.to),
+    keyword: values.q, action: values.action, username: values.username,
+    userId: values.userId, resource: values.resource, ip: values.ip,
+    outcome: values.outcome, category: values.category,
+  }), [values]);
+
+  const list = useQuery({
+    queryKey: ['audit-logs', query, page, pageSize],
+    queryFn: () => auditApi.listAuditLogs({ ...query, page, pageSize }),
+    placeholderData: keepPreviousData,
+  });
+  useClampPage(filters, list.data?.total);
+  const health = useQuery({ queryKey: ['audit-health'], queryFn: auditApi.health, refetchInterval: 60_000 });
+  const healthWarning = health.isError
+    ? '无法读取审计健康状态'
+    : health.data && (health.data.failedWrites || health.data.failedTransactionWrites || health.data.droppedEvents)
+      ? `本次运行：审计写入失败 ${health.data.failedWrites} 次，业务回滚 ${health.data.failedTransactionWrites} 次，过载丢弃 ${health.data.droppedEvents} 条，请检查服务端日志。`
+      : undefined;
+
+  const fields: FilterField[] = [
+    { kind: 'search', key: 'q', placeholder: '搜索操作者 / 动作 / 目标 / IP', width: 260 },
+    { kind: 'dateRange', from: 'from', to: 'to', label: '时间', showTime: true, placeholder: ['默认最近 7 天', '现在'] },
+    { kind: 'select', key: 'category', label: '类别', options: CATEGORY_OPTIONS },
+    { kind: 'select', key: 'outcome', label: '结果', options: [{ value: 'success', label: '成功 / 已提交' }, { value: 'failed', label: '失败' }] },
+    {
+      kind: 'select', key: 'action', label: '操作', showSearch: true, width: 220, advanced: true,
+      options: Object.entries(labels).map(([value, label]) => ({ value, label })),
+    },
+    { kind: 'text', key: 'username', label: '操作者', placeholder: '用户名 / 密钥名称', advanced: true },
+    { kind: 'text', key: 'userId', label: '操作者 ID', advanced: true },
+    { kind: 'text', key: 'resource', label: '目标', placeholder: 'ID / 路径', advanced: true },
+    { kind: 'text', key: 'ip', label: '来源 IP', placeholder: '支持部分匹配', advanced: true },
   ];
+
+  const columns: TableColumnsType<AuditLogDto> = [
+    { title: '时间', dataIndex: 'createdAt', width: 170, render: (_, r) => <span className="cell-time cell-mono">{dayjs(r.createdAt).format('YYYY-MM-DD HH:mm:ss')}</span> },
+    {
+      title: '操作者', dataIndex: 'username', width: 160,
+      render: (_, r) => r.username || r.userId
+        ? <a onClick={() => filters.set(r.userId ? { userId: r.userId } : { username: r.username ?? undefined })}>{r.username ?? r.userId}</a>
+        : <Typography.Text type="secondary">未识别</Typography.Text>,
+    },
+    {
+      title: '操作', dataIndex: 'action', width: 170,
+      render: (_, r) => <a title={r.action} onClick={() => filters.set({ action: r.action })}>{labels[r.action] ?? r.action}</a>,
+    },
+    { title: '目标', dataIndex: 'resource', ellipsis: true, render: (_, r) => <span className="cell-mono">{r.resource}</span> },
+    {
+      title: '来源 IP', dataIndex: 'ipAddr', width: 150,
+      render: (_, r) => r.ipAddr ? <a className="cell-mono" onClick={() => filters.set({ ip: r.ipAddr ?? undefined })}>{r.ipAddr}</a> : <Typography.Text type="secondary">—</Typography.Text>,
+    },
+    { title: '次数', width: 70, render: (_, r) => <span className="cell-mono">{String(metadata(r).occurrences ?? 1)}</span> },
+    { title: '结果', width: 110, render: (_, r) => <Tag bordered={false} color={outcome(r) === '失败' ? 'error' : outcome(r) === '历史记录未提供' ? 'default' : 'success'}>{outcome(r)}</Tag> },
+  ];
+
   const exportLogs = async () => {
     setExporting(true);
     try {
-      const rows: AuditLogDto[]=[];
-      const frozen = {...query,to:Math.min(query.to ?? Date.now(),Date.now())};
-      for(let page=1;page<=100;page++) {
-        const data=await auditApi.listAuditLogs({...frozen,page,pageSize:100});
-        if(data.total>10000) throw new Error('结果超过 10000 条，请缩小筛选范围后导出');
+      const rows: AuditLogDto[] = [];
+      const now = Date.now();
+      const to = Math.min(query.to ?? now, now);
+      const frozen = { ...query, from: query.from ?? to - 7 * DAY, to };
+      for (let p = 1; p <= 100; p++) {
+        const data = await auditApi.listAuditLogs({ ...frozen, page: p, pageSize: 100 });
+        if (data.total > 10000) throw new Error('结果超过 10000 条，请缩小筛选范围后导出');
         rows.push(...data.items);
-        if(rows.length>=data.total || !data.items.length) break;
+        if (rows.length >= data.total || !data.items.length) break;
       }
-      const lines=[['时间','操作者','操作者ID','操作','目标','来源IP','结果','次数','首次发生','最近发生','HTTP状态','请求ID'],...rows.map(r=>[
-        dayjs(r.createdAt).format('YYYY-MM-DD HH:mm:ss'),r.username,r.userId,labels[r.action] ?? r.action,r.resource,r.ipAddr,outcome(r),metadata(r).occurrences ?? 1,
+      const lines = [['时间', '操作者', '操作者ID', '操作', '目标', '来源IP', '结果', '次数', '首次发生', '最近发生', 'HTTP状态', '请求ID'], ...rows.map((r) => [
+        dayjs(r.createdAt).format('YYYY-MM-DD HH:mm:ss'), r.username, r.userId, labels[r.action] ?? r.action, r.resource, r.ipAddr, outcome(r), metadata(r).occurrences ?? 1,
         dayjs(Number(metadata(r).first_seen_at ?? r.createdAt)).format('YYYY-MM-DD HH:mm:ss'),
-        dayjs(Number(metadata(r).last_seen_at ?? r.createdAt)).format('YYYY-MM-DD HH:mm:ss'),r.statusCode,metadata(r).request_id,
+        dayjs(Number(metadata(r).last_seen_at ?? r.createdAt)).format('YYYY-MM-DD HH:mm:ss'), r.statusCode, metadata(r).request_id,
       ])];
-      const url=URL.createObjectURL(new Blob(['\uFEFF'+lines.map(row=>row.map(csvCell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
-      const link=document.createElement('a');link.href=url;link.download='audit-logs.csv';link.click();
-      setTimeout(()=>URL.revokeObjectURL(url),1000);
-    } catch(error) {message.error(error instanceof Error?error.message:'导出失败');}
-    finally {setExporting(false);}
+      const url = URL.createObjectURL(new Blob(['\uFEFF' + lines.map((row) => row.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+      const link = document.createElement('a'); link.href = url; link.download = 'audit-logs.csv'; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      message.success(`已导出 ${rows.length} 条记录`);
+    } catch (error) { message.error(error instanceof Error ? error.message : '导出失败'); }
+    finally { setExporting(false); }
   };
-  return <div>
-    <Typography.Title level={4}>审计日志</Typography.Title>
-    {healthWarning && <Alert type="warning" showIcon message={healthWarning} style={{marginBottom:12}}/>}
-    <ProTable<AuditLogDto,AuditLogQuery> rowKey="id" columns={columns} actionRef={actionRef} params={query}
-      search={false} scroll={{x:1100}} pagination={{defaultPageSize:20,showSizeChanger:true}}
-      expandable={{expandedRowRender:r=><Details record={r}/>}}
-      toolBarRender={()=>[<Button key="export" loading={exporting} onClick={exportLogs}>导出筛选结果（脱敏 CSV）</Button>]}
-      toolbar={{search:<Space wrap>
-        <DatePicker.RangePicker showTime allowClear={false} value={[dayjs(query.from),dayjs(query.to)]}
-          onChange={r=>r?.[0]&&r[1]&&filter({from:String(r[0].valueOf()),to:String(r[1].valueOf())})}/>
-        <Select allowClear showSearch optionFilterProp="label" placeholder="操作" style={{width:180}} value={query.action}
-          options={Object.entries(labels).map(([value,label])=>({value,label}))} onChange={value=>filter({action:value})}/>
-        <Select allowClear placeholder="结果" style={{width:100}} value={query.outcome} options={[{value:'success',label:'成功/已提交'},{value:'failed',label:'失败'}]} onChange={value=>filter({outcome:value})}/>
-        <Select allowClear placeholder="类别" style={{width:130}} value={query.category} options={[
-          ['network','网络/DNS'],['user','用户'],['group','用户组'],['peer','节点'],['backup','备份'],['api_key','API 密钥'],['notification','通知'],['integration','集成'],['system','系统'],['login','登录'],
-        ].map(([value,label])=>({value,label}))} onChange={value=>filter({category:value})}/>
-        <Input.Search key={`name-${query.username ?? ''}`} allowClear placeholder="用户名 / 密钥名称" defaultValue={query.username} onSearch={value=>filter({username:value})} style={{width:190}}/>
-        <Input.Search key={`id-${query.userId ?? ''}`} allowClear placeholder="操作者 ID" defaultValue={query.userId} onSearch={value=>filter({userId:value})} style={{width:170}}/>
-        <Input.Search key={`resource-${query.resource ?? ''}`} allowClear placeholder="目标 ID / 路径" defaultValue={query.resource} onSearch={value=>filter({resource:value})} style={{width:190}}/>
-      </Space>}}
-      request={async p=>{try{
-        try {const h=await auditApi.health();setHealthWarning(h.failedWrites || h.failedTransactionWrites || h.droppedEvents ? `本次运行：审计写入失败 ${h.failedWrites} 次，业务回滚 ${h.failedTransactionWrites} 次，过载丢弃 ${h.droppedEvents} 条，请检查服务端日志。` : undefined);} catch {setHealthWarning('无法读取审计健康状态');}
-        const page=await auditApi.listAuditLogs({...query,page:p.current,pageSize:p.pageSize});return {data:page.items,total:page.total,success:true};}
-        catch{message.error('加载审计日志失败');return {data:[],total:0,success:false};}}}/>
-  </div>;
+
+  return (
+    <div>
+      <PageHeader
+        title="审计日志"
+        description="记录登录、配置变更与管理操作；点击表格中的操作者、操作或 IP 可快速筛选"
+        extra={<Button icon={<DownloadOutlined />} loading={exporting} onClick={exportLogs}>导出筛选结果（脱敏 CSV）</Button>}
+      />
+      {healthWarning && <Alert type="warning" showIcon message={healthWarning} style={{ marginBottom: 12 }} />}
+      <FilterBar filters={filters} fields={fields} />
+      <ListCard
+        title="日志记录"
+        total={list.data?.total}
+        onRefresh={() => void list.refetch()}
+        refreshing={list.isFetching}
+        error={list.error}
+        errorTitle="加载审计日志失败"
+      >
+        <Table<AuditLogDto>
+          rowKey="id"
+          size="middle"
+          columns={columns}
+          dataSource={list.data?.items ?? []}
+          loading={list.isPending || (list.isFetching && list.isPlaceholderData)}
+          scroll={{ x: 1100 }}
+          expandable={{ expandedRowRender: (r) => <Details record={r} /> }}
+          pagination={{
+            current: page,
+            pageSize,
+            total: list.data?.total ?? 0,
+            showSizeChanger: true,
+            pageSizeOptions: [20, 50, 100],
+            showTotal: (total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`,
+            onChange: (p, size) => filters.setPage(p, size),
+          }}
+          locale={{
+            emptyText: list.isPending ? ' ' : (
+              <EmptyStateWithAction
+                variant="search-empty"
+                title={filters.activeCount > 0 ? '没有符合条件的日志' : '最近 7 天没有日志'}
+                description="可调整时间范围或筛选条件"
+                onAction={filters.activeCount > 0 ? filters.reset : undefined}
+              />
+            ),
+          }}
+        />
+      </ListCard>
+    </div>
+  );
 }

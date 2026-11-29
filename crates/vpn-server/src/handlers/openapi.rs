@@ -245,8 +245,21 @@ pub async fn openapi_json() -> Json<Value> {
                     "parameters": [
                         { "$ref": "#/components/parameters/Page" },
                         { "$ref": "#/components/parameters/PageSize" },
-                        { "name": "search", "in": "query", "schema": { "type": "string" } },
-                        { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["active", "disabled"] } }
+                        { "name": "search", "in": "query", "description": "模糊匹配用户名 / 邮箱，或精确匹配用户 id", "schema": { "type": "string" } },
+                        { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["active", "disabled"] } },
+                        { "name": "role", "in": "query", "schema": { "type": "string", "enum": ["admin", "user"] } },
+                        { "name": "group_id", "in": "query", "description": "人工分组 id；none 表示未分组", "schema": { "type": "string" } },
+                        { "name": "access_mode", "in": "query", "schema": { "type": "string", "enum": ["legacy", "approval_required"] } },
+                        { "name": "grant", "in": "query", "description": "审批授权状态", "schema": { "type": "string", "enum": ["active", "expired", "none"] } },
+                        { "name": "feishu", "in": "query", "schema": { "type": "string", "enum": ["bound", "unbound"] } },
+                        { "name": "presence", "in": "query", "description": "是否有在线终端", "schema": { "type": "string", "enum": ["online", "offline"] } },
+                        { "name": "created_from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "created_to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "last_login_from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "last_login_to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "never_logged_in", "in": "query", "schema": { "type": "boolean" } },
+                        { "name": "order_by", "in": "query", "schema": { "type": "string", "enum": ["created_at", "username", "last_login_at"] } },
+                        { "name": "order_dir", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"] } }
                     ],
                     "responses": { "200": { "$ref": "#/components/responses/EnvelopePage" } }
                 },
@@ -387,8 +400,20 @@ pub async fn openapi_json() -> Json<Value> {
                     "parameters": [
                         { "$ref": "#/components/parameters/Page" },
                         { "$ref": "#/components/parameters/PageSize" },
-                        { "name": "search", "in": "query", "schema": { "type": "string" } },
-                        { "name": "status", "in": "query", "schema": { "type": "string" } }
+                        { "name": "search", "in": "query", "description": "模糊匹配用户名 / 邮箱 / 设备名 / 虚拟 IP / endpoint / 公钥", "schema": { "type": "string" } },
+                        { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["online", "offline", "deleted", "force_removed"] } },
+                        { "name": "user_id", "in": "query", "schema": { "type": "string" } },
+                        { "name": "group_id", "in": "query", "description": "所属用户的分组 id；none 表示未分组", "schema": { "type": "string" } },
+                        { "name": "site_gateway", "in": "query", "schema": { "type": "string", "enum": ["yes", "no"] } },
+                        { "name": "os", "in": "query", "description": "操作系统关键字", "schema": { "type": "string" } },
+                        { "name": "client_version", "in": "query", "description": "客户端版本前缀", "schema": { "type": "string" } },
+                        { "name": "gateway_id", "in": "query", "description": "集群当前网关 id；local 为内置网关", "schema": { "type": "string" } },
+                        { "name": "last_seen_from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "last_seen_to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "created_from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "created_to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "order_by", "in": "query", "schema": { "type": "string", "enum": ["last_seen_at", "created_at", "device_name", "username", "vpn_ip"] } },
+                        { "name": "order_dir", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"] } }
                     ],
                     "responses": { "200": { "$ref": "#/components/responses/EnvelopePage" } }
                 }
@@ -444,7 +469,9 @@ pub async fn openapi_json() -> Json<Value> {
                         { "name": "category", "in": "query", "schema": { "type": "string" } },
                         { "name": "outcome", "in": "query", "schema": { "type": "string", "enum": ["success", "failed"] } },
                         { "name": "from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
-                        { "name": "to", "in": "query", "schema": { "type": "integer", "format": "int64" } }
+                        { "name": "to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "ip", "in": "query", "description": "来源 IP 子串", "schema": { "type": "string" } },
+                        { "name": "keyword", "in": "query", "description": "模糊匹配操作者 / 动作 / 目标 / IP / 操作者 id", "schema": { "type": "string" } }
                     ],
                     "responses": { "200": { "$ref": "#/components/responses/EnvelopePage" } }
                 }

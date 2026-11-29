@@ -79,6 +79,10 @@ pub struct AuditLogFilter {
     pub username: Option<String>,
     /// 精确匹配 action（None 表示不过滤）
     pub action: Option<String>,
+    /// 来源 IP 子串
+    pub ip: Option<String>,
+    /// 关键字：模糊匹配 username / action / resource / ip_addr
+    pub keyword: Option<String>,
     pub page: u32,
     pub page_size: u32,
 }
@@ -240,9 +244,32 @@ impl SqliteAuditLogRepository {
             qb.push(" AND user_id = ");
             qb.push_bind(user_id.to_string());
         }
-        if let Some(username) = filter.username.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(username) = super::non_empty(&filter.username) {
             qb.push(" AND username LIKE ");
-            qb.push_bind(format!("%{}%", username));
+            qb.push_bind(super::like_contains(username));
+            qb.push(" ESCAPE '\\'");
+        }
+        if let Some(ip) = super::non_empty(&filter.ip) {
+            qb.push(" AND instr(ip_addr, ");
+            qb.push_bind(ip.to_string());
+            qb.push(") > 0");
+        }
+        if let Some(keyword) = super::non_empty(&filter.keyword) {
+            let pattern = super::like_contains(keyword);
+            qb.push(" AND (");
+            for (index, column) in ["username", "action", "resource", "ip_addr", "user_id"]
+                .into_iter()
+                .enumerate()
+            {
+                if index > 0 {
+                    qb.push(" OR ");
+                }
+                qb.push(column);
+                qb.push(" LIKE ");
+                qb.push_bind(pattern.clone());
+                qb.push(" ESCAPE '\\'");
+            }
+            qb.push(")");
         }
         if let Some(action) = filter.action.as_deref().filter(|s| !s.is_empty()) {
             qb.push(" AND action = ");
@@ -295,6 +322,8 @@ mod tests {
             user_id: None,
             username: None,
             action: None,
+            ip: None,
+            keyword: None,
             page: 1,
             page_size: 20,
         }

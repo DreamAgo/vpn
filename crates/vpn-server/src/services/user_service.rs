@@ -14,7 +14,7 @@ use vpn_core::{service::PasswordHasher, AppError, Result};
 use crate::{
     repositories::{
         session_repo_sqlite::SqliteSessionRepository,
-        user_repo_sqlite::{OrderByColumn, SqliteUserRepository, UserListFilter, UserRow},
+        user_repo_sqlite::{OrderByColumn, SortDir, SqliteUserRepository, UserListFilter, UserRow},
     },
     services::auth_service::AuthService,
 };
@@ -203,7 +203,20 @@ impl UserService {
         let filter = UserListFilter {
             search: query.search.clone(),
             status: query.status.clone(),
+            role: query.role.clone(),
+            group_id: query.group_id.clone(),
+            access_mode: query.access_mode.clone(),
+            grant: query.grant.clone(),
+            feishu: query.feishu.clone(),
+            presence: query.presence.clone(),
+            created_from: query.created_from,
+            created_to: query.created_to,
+            last_login_from: query.last_login_from,
+            last_login_to: query.last_login_to,
+            never_logged_in: query.never_logged_in.unwrap_or(false),
+            now_ms: chrono::Utc::now().timestamp_millis(),
             order_by: OrderByColumn::parse(query.order_by.as_deref()),
+            order_dir: SortDir::parse(query.order_dir.as_deref()),
             page,
             page_size,
         };
@@ -217,6 +230,14 @@ impl UserService {
             .map(user_row_to_dto)
             .collect();
         self.populate_approval_grants(&mut items).await?;
+        let ids: Vec<&str> = items.iter().map(|user| user.id.as_str()).collect();
+        let counts = self.user_repo.device_counts(&ids).await?;
+        for (user_id, total, online) in counts {
+            if let Some(user) = items.iter_mut().find(|user| user.id == user_id) {
+                user.device_count = total;
+                user.online_device_count = online;
+            }
+        }
         Ok(Page::new(items, total, page, page_size))
     }
 
@@ -337,6 +358,8 @@ fn user_row_to_dto(row: UserRow) -> UserDto {
         access_mode: row.access_mode,
         approval_grants: Vec::new(),
         feishu_bindings: Vec::new(),
+        device_count: 0,
+        online_device_count: 0,
         created_at: row.created_at,
     }
 }
@@ -778,27 +801,15 @@ mod tests {
             .await
             .unwrap();
 
-        let page = svc
-            .list_users(&ListUsersQuery {
-                page: None,
-                page_size: None,
-                search: None,
-                status: None,
-                order_by: None,
-            })
-            .await
-            .unwrap();
+        let page = svc.list_users(&ListUsersQuery::default()).await.unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.page, 1);
         assert_eq!(page.page_size, 20);
 
         let page = svc
             .list_users(&ListUsersQuery {
-                page: None,
-                page_size: None,
                 search: Some("ali".to_string()),
-                status: None,
-                order_by: None,
+                ..Default::default()
             })
             .await
             .unwrap();

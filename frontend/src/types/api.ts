@@ -300,6 +300,10 @@ export interface UserDto {
   feishuBindings?: FeishuBindingDto[];
   groupIds: string[]; // 所属用户组 id 列表（可属多个组；未分组为空）
   maxDevices: number; // 终端数量上限（≥1，默认 1）
+  /** 有效终端数（未删除/未强制下线；仅列表接口填充） */
+  deviceCount?: number;
+  /** 在线终端数（仅列表接口填充） */
+  onlineDeviceCount?: number;
   createdAt: number;
 }
 
@@ -361,9 +365,26 @@ export interface CreateUserResponse {
 export interface ListUsersQuery {
   page?: number;
   pageSize?: number;
+  /** 模糊匹配用户名 / 邮箱，或精确匹配用户 ID */
   search?: string;
   status?: string;
+  role?: string;
+  /** 用户组 ID；"none" 表示未分组 */
+  groupId?: string;
+  accessMode?: string;
+  /** active / expired / none */
+  grant?: string;
+  /** bound / unbound */
+  feishu?: string;
+  /** online / offline */
+  presence?: string;
+  createdFrom?: number;
+  createdTo?: number;
+  lastLoginFrom?: number;
+  lastLoginTo?: number;
+  neverLoggedIn?: boolean;
   orderBy?: string;
+  orderDir?: 'asc' | 'desc';
 }
 
 export interface UpdateUserRequest {
@@ -461,8 +482,23 @@ export interface UpdatePeerRoutesRequest {
 export interface AdminPeerQuery {
   page?: number;
   pageSize?: number;
+  /** 模糊匹配用户名 / 邮箱 / 设备名 / 虚拟 IP / endpoint / 公钥 */
   search?: string;
   status?: string;
+  userId?: string;
+  /** 所属用户的分组 ID；"none" 表示未分组 */
+  groupId?: string;
+  /** yes / no */
+  siteGateway?: string;
+  os?: string;
+  clientVersion?: string;
+  gatewayId?: string;
+  lastSeenFrom?: number;
+  lastSeenTo?: number;
+  createdFrom?: number;
+  createdTo?: number;
+  orderBy?: string;
+  orderDir?: 'asc' | 'desc';
 }
 
 export interface AuditLogDto {
@@ -487,6 +523,10 @@ export interface AuditLogQuery {
   userId?: string;
   username?: string;
   action?: string;
+  /** 来源 IP 子串 */
+  ip?: string;
+  /** 模糊匹配操作者 / 动作 / 目标 / IP */
+  keyword?: string;
   page?: number;
   pageSize?: number;
 }

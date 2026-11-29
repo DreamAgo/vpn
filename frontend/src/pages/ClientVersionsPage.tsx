@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Alert, App, Button, Card, Descriptions, Input, Space, Switch, Table, Typography } from 'antd';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { clientUpdatesApi } from '@/services/clientUpdates';
+import { SettingsPage } from '@/components/SettingsPage';
 const time = (value: number | null | undefined) => value ? new Date(value).toLocaleString() : '尚未同步';
 export function ClientVersionsPage() {
   const { message } = App.useApp();
@@ -36,9 +37,11 @@ export function ClientVersionsPage() {
     } catch (e) { message.error(e instanceof Error ? e.message : '无法开始同步'); }
     finally { setStarting(false); }
   };
-  return <Space direction="vertical" size="middle" style={{ width: '100%', maxWidth: 1100 }}>
-    <Typography.Title level={4}>客户端版本</Typography.Title>
-    <Typography.Paragraph type="secondary">从 GitHub 同步正式版本，安装包保存在本服务端。客户端检查更新和下载安装包均使用本服务端地址。</Typography.Paragraph>
+  return <SettingsPage
+    title="客户端版本"
+    description="从 GitHub 同步正式版本，安装包保存在本服务端；客户端检查更新和下载安装包均使用本服务端地址"
+    width={1100}
+  >
     {query.isError && <Alert type="error" showIcon message="无法读取版本信息" description={query.error.message} action={<Button onClick={() => query.refetch()}>重试</Button>} />}
     <Card title="同步设置" loading={query.isPending}>
       <Space direction="vertical" style={{ width: '100%' }} size="middle">
@@ -82,5 +85,5 @@ export function ClientVersionsPage() {
         { title: '下载', dataIndex: 'url', render: (url: string) => <a href={url}>下载安装包</a> },
       ]} />
     </Card>
-  </Space>;
+  </SettingsPage>;
 }

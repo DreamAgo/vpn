@@ -15,8 +15,9 @@ import { useNavigate } from 'react-router-dom';
 
 import { backupApi, type RestoreResult } from '@/services/backup';
 import { useAuthStore } from '@/stores/authStore';
+import { SettingsPage } from '@/components/SettingsPage';
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
 
 export function BackupPage() {
   const { message, modal } = App.useApp();
@@ -73,10 +74,7 @@ export function BackupPage() {
   };
 
   return (
-    <div style={{ maxWidth: 880 }}>
-      <Title level={4} style={{ marginBottom: 16 }}>
-        备份与恢复
-      </Title>
+    <SettingsPage title="备份恢复" description="下载控制面配置备份，或从备份文件恢复" width={880}>
 
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
         <Alert
@@ -139,6 +137,6 @@ export function BackupPage() {
           </Card>
         )}
       </Space>
-    </div>
+    </SettingsPage>
   );
 }

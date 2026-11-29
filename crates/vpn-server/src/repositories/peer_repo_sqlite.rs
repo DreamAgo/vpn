@@ -5,6 +5,8 @@ use chrono::Utc;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use vpn_core::{AppError, Result};
 
+use super::SortDir;
+
 /// 数据库行（peers 表）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PeerRow {
@@ -477,8 +479,10 @@ impl SqlitePeerRepository {
                FROM peers p JOIN users u ON p.user_id = u.id"#,
         );
         Self::push_admin_where(&mut qb, filter);
-        // NULL last_seen_at 排最后：先按 IS NULL 升序，再按值降序。
-        qb.push(" ORDER BY (p.last_seen_at IS NULL) ASC, p.last_seen_at DESC LIMIT ");
+        // 排序列与方向均来自白名单枚举；NULL 排最后，p.id 作为稳定次级键保证翻页一致。
+        qb.push(" ORDER BY ");
+        qb.push(filter.order_by.sql_clause(filter.order_dir));
+        qb.push(" LIMIT ");
         qb.push_bind(page_size as i64);
         qb.push(" OFFSET ");
         qb.push_bind(offset);
@@ -504,7 +508,7 @@ impl SqlitePeerRepository {
         Ok(count.0)
     }
 
-    /// 拼接 admin 列表 WHERE 子句（search / status）；绑定值用占位符防注入。
+    /// 拼接 admin 列表 WHERE 子句；用户输入全部走绑定参数，枚举取值只拼接白名单常量。
     fn push_admin_where(qb: &mut QueryBuilder<Sqlite>, filter: &AdminPeerFilter) {
         let mut first = true;
         let mut clause = |qb: &mut QueryBuilder<Sqlite>| {
@@ -516,33 +520,200 @@ impl SqlitePeerRepository {
             }
         };
 
-        if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(search) = super::non_empty(&filter.search) {
             clause(qb);
-            let pattern = format!("%{}%", search);
-            qb.push("(u.username LIKE ");
-            qb.push_bind(pattern.clone());
-            qb.push(" OR p.device_name LIKE ");
-            qb.push_bind(pattern);
+            let pattern = super::like_contains(search);
+            qb.push("(");
+            let mut columns = [
+                "u.username",
+                "u.email",
+                "p.device_name",
+                "p.vpn_ip",
+                "p.endpoint",
+                "p.wg_public_key",
+            ]
+            .into_iter()
+            .peekable();
+            while let Some(column) = columns.next() {
+                qb.push(column);
+                qb.push(" LIKE ");
+                qb.push_bind(pattern.clone());
+                qb.push(" ESCAPE '\\'");
+                if columns.peek().is_some() {
+                    qb.push(" OR ");
+                }
+            }
             qb.push(")");
         }
 
-        if let Some(status) = filter.status.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(status) = super::non_empty(&filter.status) {
             clause(qb);
             qb.push("p.status = ");
             qb.push_bind(status.to_string());
         }
+
+        if let Some(user_id) = super::non_empty(&filter.user_id) {
+            clause(qb);
+            qb.push("p.user_id = ");
+            qb.push_bind(user_id.to_string());
+        }
+
+        match super::non_empty(&filter.group_id) {
+            Some("none") => {
+                clause(qb);
+                qb.push(
+                    "NOT EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = p.user_id)",
+                );
+            }
+            Some(group_id) => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = p.user_id AND m.group_id = ");
+                qb.push_bind(group_id.to_string());
+                qb.push(")");
+            }
+            None => {}
+        }
+
+        match super::non_empty(&filter.site_gateway) {
+            Some("yes") => {
+                clause(qb);
+                qb.push("p.routed_subnets <> ''");
+            }
+            Some("no") => {
+                clause(qb);
+                qb.push("p.routed_subnets = ''");
+            }
+            _ => {}
+        }
+
+        if let Some(os) = super::non_empty(&filter.os) {
+            clause(qb);
+            qb.push("p.os_info LIKE ");
+            qb.push_bind(super::like_contains(os));
+            qb.push(" ESCAPE '\\'");
+        }
+
+        if let Some(version) = super::non_empty(&filter.client_version) {
+            clause(qb);
+            let version = version.trim_start_matches('v');
+            qb.push("p.client_version LIKE ");
+            qb.push_bind(super::like_prefix(version));
+            qb.push(" ESCAPE '\\'");
+        }
+
+        if let Some(ids) = &filter.peer_ids {
+            clause(qb);
+            qb.push("p.id IN (SELECT value FROM json_each(");
+            qb.push_bind(serde_json::json!(ids).to_string());
+            qb.push("))");
+        }
+
+        for (column, op, value) in [
+            ("p.last_seen_at", ">=", filter.last_seen_from),
+            ("p.last_seen_at", "<=", filter.last_seen_to),
+            ("p.created_at", ">=", filter.created_from),
+            ("p.created_at", "<=", filter.created_to),
+        ] {
+            if let Some(value) = value {
+                clause(qb);
+                qb.push(column);
+                qb.push(" ");
+                qb.push(op);
+                qb.push(" ");
+                qb.push_bind(value);
+            }
+        }
+    }
+}
+
+/// admin peer 列表可排序列（白名单）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdminPeerOrder {
+    #[default]
+    LastSeenAt,
+    CreatedAt,
+    DeviceName,
+    Username,
+    VpnIp,
+}
+
+impl AdminPeerOrder {
+    /// 非法值回退 LastSeenAt。
+    pub fn parse(input: Option<&str>) -> Self {
+        match input {
+            Some("created_at") => Self::CreatedAt,
+            Some("device_name") => Self::DeviceName,
+            Some("username") => Self::Username,
+            Some("vpn_ip") => Self::VpnIp,
+            _ => Self::LastSeenAt,
+        }
+    }
+
+    fn sql_clause(self, dir: Option<SortDir>) -> String {
+        let (column, default_dir) = match self {
+            Self::LastSeenAt => ("p.last_seen_at", SortDir::Desc),
+            Self::CreatedAt => ("p.created_at", SortDir::Desc),
+            Self::DeviceName => ("p.device_name", SortDir::Asc),
+            Self::Username => ("u.username", SortDir::Asc),
+            // 按 IPv4 数值排序（字符串排序会把 10.8.0.100 排在 10.8.0.11 前）；
+            // vpn_ip 由服务端以标准点分格式写入，可安全转成 JSON 数组求值。
+            Self::VpnIp => (
+                "(SELECT SUM(value << (8 * (3 - key))) FROM json_each('[' || replace(p.vpn_ip, '.', ',') || ']'))",
+                SortDir::Asc,
+            ),
+        };
+        let dir = dir.unwrap_or(default_dir).sql();
+        format!("({column} IS NULL) ASC, {column} {dir}, p.id {dir}")
     }
 }
 
 /// admin peer 列表过滤条件（已归一化：page/page_size 已套默认值）。
 #[derive(Debug, Clone)]
 pub struct AdminPeerFilter {
-    /// 模糊匹配 username / device_name（None 表示不过滤）
+    /// 模糊匹配 username / email / device_name / vpn_ip / endpoint / 公钥
     pub search: Option<String>,
     /// 状态精确筛选（None 表示不过滤）
     pub status: Option<String>,
+    pub user_id: Option<String>,
+    /// 用户所属分组；`Some("none")` 表示未分组
+    pub group_id: Option<String>,
+    /// yes / no
+    pub site_gateway: Option<String>,
+    pub os: Option<String>,
+    pub client_version: Option<String>,
+    /// 只保留这些节点（按集群当前网关筛选时由集群解析）；None 表示不限
+    pub peer_ids: Option<Vec<String>>,
+    pub last_seen_from: Option<i64>,
+    pub last_seen_to: Option<i64>,
+    pub created_from: Option<i64>,
+    pub created_to: Option<i64>,
+    pub order_by: AdminPeerOrder,
+    pub order_dir: Option<SortDir>,
     pub page: u32,
     pub page_size: u32,
+}
+
+impl Default for AdminPeerFilter {
+    fn default() -> Self {
+        Self {
+            search: None,
+            status: None,
+            user_id: None,
+            group_id: None,
+            site_gateway: None,
+            os: None,
+            client_version: None,
+            peer_ids: None,
+            last_seen_from: None,
+            last_seen_to: None,
+            created_from: None,
+            created_to: None,
+            order_by: AdminPeerOrder::LastSeenAt,
+            order_dir: None,
+            page: 1,
+            page_size: 20,
+        }
+    }
 }
 
 /// admin peer 列表行（peers JOIN users）。
@@ -815,12 +986,7 @@ mod tests {
     }
 
     fn admin_filter_default() -> AdminPeerFilter {
-        AdminPeerFilter {
-            search: None,
-            status: None,
-            page: 1,
-            page_size: 20,
-        }
+        AdminPeerFilter::default()
     }
 
     #[tokio::test]
@@ -835,6 +1001,46 @@ mod tests {
         assert_eq!(rows[0].email, "a@e.com");
         assert_eq!(rows[0].device_name, "MBP");
         assert_eq!(repo.count_admin(&admin_filter_default()).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_admin_sorts_vpn_ip_numerically() {
+        let repo = SqlitePeerRepository::new(setup_pool().await);
+        for (id, ip) in [
+            ("p1", "10.8.0.100"),
+            ("p2", "10.8.0.9"),
+            ("p3", "10.8.1.2"),
+            ("p4", "10.8.0.11"),
+        ] {
+            repo.insert(id, "user-1", id, &format!("PK-{id}"), ip, None, None, "")
+                .await
+                .unwrap();
+        }
+        let mut f = admin_filter_default();
+        f.order_by = AdminPeerOrder::VpnIp;
+        let ips: Vec<String> = repo
+            .list_admin(&f)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.vpn_ip)
+            .collect();
+        assert_eq!(ips, ["10.8.0.9", "10.8.0.11", "10.8.0.100", "10.8.1.2"]);
+        f.order_dir = Some(SortDir::Desc);
+        let ips: Vec<String> = repo
+            .list_admin(&f)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.vpn_ip)
+            .collect();
+        assert_eq!(ips, ["10.8.1.2", "10.8.0.100", "10.8.0.11", "10.8.0.9"]);
+
+        // 按节点集合筛选（集群当前网关筛选的落地方式）。
+        f.peer_ids = Some(vec!["p2".into(), "p3".into()]);
+        assert_eq!(repo.count_admin(&f).await.unwrap(), 2);
+        f.peer_ids = Some(vec![]);
+        assert_eq!(repo.count_admin(&f).await.unwrap(), 0);
     }
 
     #[tokio::test]

@@ -830,20 +830,12 @@ impl Cluster {
         self.read_device(&peer).await
     }
 
-    /// Decorate only this page, using a single query to recheck current
-    /// ownership and authorization before attaching a recent measurement.
-    pub async fn fill_gateway_status(&self, peers: &mut [AdminPeerView]) -> Result<()> {
-        let online: Vec<&str> = peers
-            .iter()
-            .filter(|peer| peer.status == "online")
-            .map(|peer| peer.id.as_str())
-            .collect();
-        if online.is_empty() {
-            return Ok(());
-        }
-        let runtime = self.runtime.lock().await;
+    /// Recheck current ownership and authorization for online peers in one query.
+    /// `peer_ids = None` covers every online peer. Rows still need
+    /// [`Self::is_effective`] before they count as the peer's current gateway.
+    async fn gateway_rows(&self, peer_ids: Option<&[&str]>) -> Result<Vec<GatewayStatus>> {
         let default = self.default_gateway().await?;
-        let rows = sqlx::query_as::<_, GatewayStatus>(
+        sqlx::query_as::<_, GatewayStatus>(
             r#"WITH active AS (
                 SELECT p.id, p.wg_public_key AS public_key, d.revision,
                        d.confirmed_gateway_id, d.confirmed_revision,
@@ -858,7 +850,8 @@ impl Cluster {
                 LEFT JOIN cluster_devices d ON d.peer_id=p.id AND d.public_key=p.wg_public_key
                 LEFT JOIN cluster_remote_leases r ON r.vpn_ip=p.vpn_ip
                 LEFT JOIN cluster_local_leases l ON l.vpn_ip=p.vpn_ip AND l.peer_id=p.id AND l.public_key=p.wg_public_key
-                WHERE p.status='online' AND p.id IN (SELECT value FROM json_each(?3))
+                WHERE p.status='online'
+                AND (?3 IS NULL OR p.id IN (SELECT value FROM json_each(?3)))
                 AND NOT EXISTS (
                     SELECT 1 FROM external_identities e
                     JOIN feishu_user_states f ON f.subject=e.subject
@@ -872,21 +865,53 @@ impl Cluster {
         )
         .bind(now_ms())
         .bind(BUILTIN)
-        .bind(serde_json::json!(online).to_string())
+        .bind(peer_ids.map(|ids| serde_json::json!(ids).to_string()))
         .bind(default)
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?;
+        .map_err(db)
+    }
+
+    /// A rechecked row only counts once its gateway is configured and, for
+    /// devices under remote control, the client has confirmed the switch.
+    fn is_effective(&self, row: &GatewayStatus) -> bool {
+        self.has_gateway(&row.gateway_id)
+            && (row.revision.is_none()
+                || row.confirmed_gateway_id.as_deref() == Some(&row.gateway_id))
+    }
+
+    /// Online peers whose current gateway (as shown by [`Self::fill_gateway_status`])
+    /// is `gateway_id`; used by the admin list filter so filter and column agree.
+    pub async fn peer_ids_on_gateway(&self, gateway_id: &str) -> Result<Vec<String>> {
+        let _runtime = self.runtime.lock().await;
+        Ok(self
+            .gateway_rows(None)
+            .await?
+            .into_iter()
+            .filter(|row| row.gateway_id == gateway_id && self.is_effective(row))
+            .map(|row| row.id)
+            .collect())
+    }
+
+    /// Decorate only this page, using a single query to recheck current
+    /// ownership and authorization before attaching a recent measurement.
+    pub async fn fill_gateway_status(&self, peers: &mut [AdminPeerView]) -> Result<()> {
+        let online: Vec<&str> = peers
+            .iter()
+            .filter(|peer| peer.status == "online")
+            .map(|peer| peer.id.as_str())
+            .collect();
+        if online.is_empty() {
+            return Ok(());
+        }
+        let runtime = self.runtime.lock().await;
+        let rows = self.gateway_rows(Some(&online)).await?;
         let mut rows: HashMap<_, _> = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
         for peer in peers {
             let Some(row) = rows.remove(&peer.id) else {
                 continue;
             };
-            if row.public_key != peer.wg_public_key
-                || !self.has_gateway(&row.gateway_id)
-                || (row.revision.is_some()
-                    && row.confirmed_gateway_id.as_deref() != Some(&row.gateway_id))
-            {
+            if row.public_key != peer.wg_public_key || !self.is_effective(&row) {
                 continue;
             }
             peer.gateway_quality = runtime
@@ -1630,16 +1655,21 @@ mod tests {
     async fn listed_device(cluster: &Cluster, id: &str) -> AdminPeerView {
         let mut page = cluster
             .peer
-            .list_admin_peers(&vpn_api_types::peer::AdminPeerQuery {
-                page: None,
-                page_size: None,
-                search: None,
-                status: None,
-            })
+            .list_admin_peers(&vpn_api_types::peer::AdminPeerQuery::default())
             .await
             .unwrap();
         cluster.fill_gateway_status(&mut page.items).await.unwrap();
-        page.items.into_iter().find(|peer| peer.id == id).unwrap()
+        let peer = page.items.into_iter().find(|peer| peer.id == id).unwrap();
+        // 管理端「当前网关」筛选必须与列表列显示一致。
+        for gateway in [BUILTIN, "edge"] {
+            let ids = cluster.peer_ids_on_gateway(gateway).await.unwrap();
+            assert_eq!(
+                ids.contains(&peer.id),
+                peer.current_gateway_id.as_deref() == Some(gateway),
+                "gateway filter for {gateway} disagrees with column"
+            );
+        }
+        peer
     }
 
     #[tokio::test]

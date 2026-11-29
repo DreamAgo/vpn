@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { ProLayout, type ProLayoutProps } from '@ant-design/pro-components';
 import { useQuery } from '@tanstack/react-query';
 import { Dropdown, App, Button, Tooltip } from 'antd';
@@ -21,6 +21,7 @@ import {
   AppstoreOutlined,
   MoonOutlined,
   SunOutlined,
+  CloudDownloadOutlined,
 } from '@ant-design/icons';
 
 import { useAuthStore } from '@/stores/authStore';
@@ -33,31 +34,79 @@ import {
   type ThemePalette,
 } from '@/theme';
 
-const adminRoutes: NonNullable<ProLayoutProps['route']>['routes'] = [
-  { path: '/dashboard', name: '仪表盘', icon: <DashboardOutlined /> },
-  { path: '/traffic', name: '流量统计', icon: <BarChartOutlined /> },
-  { path: '/users', name: '用户', icon: <UserOutlined /> },
-  { path: '/groups', name: '用户组', icon: <TeamOutlined /> },
-  { path: '/subnets', name: '网段组', icon: <PartitionOutlined /> },
-  { path: '/peers', name: '节点', icon: <ApiOutlined /> },
-  { path: '/audit-logs', name: '日志', icon: <FileTextOutlined /> },
-  { path: '/api-keys', name: 'API Key', icon: <KeyOutlined /> },
-  { path: '/notifications', name: '通知设置', icon: <BellOutlined /> },
-  { path: '/network-settings', name: '网络设置', icon: <GlobalOutlined /> },
-  { path: '/integration-settings', name: '集成设置', icon: <AppstoreOutlined /> },
-  { path: '/client-versions', name: '客户端版本', icon: <AppstoreOutlined /> },
-  { path: '/backup', name: '备份恢复', icon: <DatabaseOutlined /> },
-  { path: '/connect', name: '接入指南', icon: <LinkOutlined /> },
+interface NavItem {
+  path: string;
+  name: string;
+  icon: ReactNode;
+}
+
+interface NavGroup {
+  key: string;
+  name: string;
+  items: NavItem[];
+}
+
+/** 管理端导航：按使用场景分组，常用的放上面。 */
+const adminNav: NavGroup[] = [
+  {
+    key: 'overview',
+    name: '概览',
+    items: [
+      { path: '/dashboard', name: '仪表盘', icon: <DashboardOutlined /> },
+      { path: '/traffic', name: '流量统计', icon: <BarChartOutlined /> },
+    ],
+  },
+  {
+    key: 'identity',
+    name: '用户与权限',
+    items: [
+      { path: '/users', name: '用户', icon: <UserOutlined /> },
+      { path: '/groups', name: '用户组', icon: <TeamOutlined /> },
+      { path: '/subnets', name: '网段组', icon: <PartitionOutlined /> },
+    ],
+  },
+  {
+    key: 'devices',
+    name: '设备与接入',
+    items: [
+      { path: '/peers', name: '节点', icon: <ApiOutlined /> },
+      { path: '/client-versions', name: '客户端版本', icon: <CloudDownloadOutlined /> },
+      { path: '/connect', name: '接入指南', icon: <LinkOutlined /> },
+    ],
+  },
+  {
+    key: 'security',
+    name: '安全与审计',
+    items: [
+      { path: '/audit-logs', name: '审计日志', icon: <FileTextOutlined /> },
+      { path: '/api-keys', name: 'API Key', icon: <KeyOutlined /> },
+    ],
+  },
+  {
+    key: 'system',
+    name: '系统设置',
+    items: [
+      { path: '/network-settings', name: '网络设置', icon: <GlobalOutlined /> },
+      { path: '/notifications', name: '通知设置', icon: <BellOutlined /> },
+      { path: '/integration-settings', name: '集成设置', icon: <AppstoreOutlined /> },
+      { path: '/backup', name: '备份恢复', icon: <DatabaseOutlined /> },
+    ],
+  },
 ];
 
-const userRoutes: NonNullable<ProLayoutProps['route']>['routes'] = [
-  { path: '/connect', name: '接入指南', icon: <LinkOutlined /> },
+const userNav: NavGroup[] = [
+  { key: 'help', name: '帮助', items: [{ path: '/connect', name: '接入指南', icon: <LinkOutlined /> }] },
 ];
 
 function routeForRole(role: string | null): ProLayoutProps['route'] {
+  const nav = role === 'admin' ? adminNav : userNav;
   return {
     path: '/',
-    routes: role === 'admin' ? adminRoutes : userRoutes,
+    routes: nav.map((group) => ({
+      path: `/__group/${group.key}`,
+      name: group.name,
+      children: group.items.map((item) => ({ path: item.path, name: item.name, icon: item.icon })),
+    })),
   };
 }
 
@@ -190,7 +239,7 @@ export function AppLayout({
       title=""
       logo={false}
       layout="side"
-      siderWidth={232}
+      siderWidth={224}
       fixSiderbar
       fixedHeader
       contentWidth="Fluid"
@@ -220,6 +269,7 @@ export function AppLayout({
           paddingInlinePageContainerContent: 0,
         },
       }}
+      menu={{ type: 'group' }}
       menuHeaderRender={(_logo, _title, props) => <Brand collapsed={props?.collapsed} palette={palette} />}
       menuFooterRender={(props) =>
         role === 'admin' ? (

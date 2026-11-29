@@ -7,19 +7,68 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use vpn_core::{AppError, Result};
 
+pub use super::SortDir;
+
 /// 用户列表查询过滤条件（已归一化：page/page_size 已套用默认值，order_by 已白名单校验）。
 #[derive(Debug, Clone)]
 pub struct UserListFilter {
-    /// 模糊匹配 username / email（None 表示不过滤）
+    /// 模糊匹配 username / email，或精确匹配 id（None 表示不过滤）
     pub search: Option<String>,
     /// 状态筛选 "active" | "disabled"（None 表示不过滤）
     pub status: Option<String>,
+    /// 角色 "admin" | "user"
+    pub role: Option<String>,
+    /// 所属分组 id；`Some("none")` 表示未分组
+    pub group_id: Option<String>,
+    /// 访问模式 legacy / approval_required
+    pub access_mode: Option<String>,
+    /// 审批授权：active / expired / none
+    pub grant: Option<String>,
+    /// 飞书绑定：bound / unbound
+    pub feishu: Option<String>,
+    /// 终端在线：online / offline
+    pub presence: Option<String>,
+    pub created_from: Option<i64>,
+    pub created_to: Option<i64>,
+    pub last_login_from: Option<i64>,
+    pub last_login_to: Option<i64>,
+    /// 只看从未登录
+    pub never_logged_in: bool,
+    /// 判断授权是否到期的当前时刻（unix ms）
+    pub now_ms: i64,
     /// 排序列（已白名单校验，可安全拼接进 SQL）
     pub order_by: OrderByColumn,
+    /// 排序方向（None 表示用排序列的默认方向）
+    pub order_dir: Option<SortDir>,
     /// 1-based 页码
     pub page: u32,
     /// 每页条数
     pub page_size: u32,
+}
+
+impl Default for UserListFilter {
+    fn default() -> Self {
+        Self {
+            search: None,
+            status: None,
+            role: None,
+            group_id: None,
+            access_mode: None,
+            grant: None,
+            feishu: None,
+            presence: None,
+            created_from: None,
+            created_to: None,
+            last_login_from: None,
+            last_login_to: None,
+            never_logged_in: false,
+            now_ms: 0,
+            order_by: OrderByColumn::CreatedAt,
+            order_dir: None,
+            page: 1,
+            page_size: 20,
+        }
+    }
 }
 
 /// 允许的排序列（白名单，防 SQL 注入）。
@@ -41,12 +90,18 @@ impl OrderByColumn {
     }
 
     /// 对应的 SQL ORDER BY 子句（含方向；仅由白名单常量构成）。
-    fn sql_clause(self) -> &'static str {
-        match self {
-            OrderByColumn::CreatedAt => "created_at DESC",
-            OrderByColumn::Username => "username ASC",
-            OrderByColumn::LastLoginAt => "last_login_at DESC",
-        }
+    fn sql_clause(self, dir: Option<SortDir>) -> String {
+        let (column, default_dir) = match self {
+            OrderByColumn::CreatedAt => ("created_at", SortDir::Desc),
+            OrderByColumn::Username => ("username", SortDir::Asc),
+            OrderByColumn::LastLoginAt => ("last_login_at", SortDir::Desc),
+        };
+        let dir = dir.unwrap_or(default_dir);
+        // NULL（从未登录）始终排最后；id 作为稳定的次级排序键，保证翻页不重复/不漏。
+        format!(
+            "({column} IS NULL) ASC, {column} {dir}, id {dir}",
+            dir = dir.sql()
+        )
     }
 }
 
@@ -607,7 +662,7 @@ impl SqliteUserRepository {
         Self::push_where(&mut qb, filter);
         // order_by 由白名单枚举生成，无注入风险。
         qb.push(" ORDER BY ");
-        qb.push(filter.order_by.sql_clause());
+        qb.push(filter.order_by.sql_clause(filter.order_dir));
         qb.push(" LIMIT ");
         qb.push_bind(page_size as i64);
         qb.push(" OFFSET ");
@@ -621,7 +676,28 @@ impl SqliteUserRepository {
         Ok(rows.into_iter().map(UserRow::from).collect())
     }
 
-    /// 拼接 WHERE 子句（search / status）；绑定值用占位符防注入。
+    /// 当前页用户的终端统计：(user_id, 有效终端数, 在线终端数)。
+    pub async fn device_counts(&self, user_ids: &[&str]) -> Result<Vec<(String, i64, i64)>> {
+        if user_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT user_id, COUNT(*), COALESCE(SUM(status = 'online'), 0) FROM peers \
+             WHERE status NOT IN ('deleted', 'force_removed') AND user_id IN (",
+        );
+        let mut ids = query.separated(", ");
+        for id in user_ids {
+            ids.push_bind(*id);
+        }
+        query.push(") GROUP BY user_id");
+        query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(Box::new(e)))
+    }
+
+    /// 拼接 WHERE 子句；所有用户输入都走绑定参数，固定取值的枚举只拼接白名单常量。
     fn push_where(qb: &mut QueryBuilder<Sqlite>, filter: &UserListFilter) {
         let mut first = true;
         let mut clause = |qb: &mut QueryBuilder<Sqlite>| {
@@ -633,20 +709,119 @@ impl SqliteUserRepository {
             }
         };
 
-        if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(search) = super::non_empty(&filter.search) {
             clause(qb);
-            let pattern = format!("%{}%", search);
+            let pattern = super::like_contains(search);
             qb.push("(username LIKE ");
             qb.push_bind(pattern.clone());
-            qb.push(" OR email LIKE ");
+            qb.push(" ESCAPE '\\' OR email LIKE ");
             qb.push_bind(pattern);
+            qb.push(" ESCAPE '\\' OR id = ");
+            qb.push_bind(search.to_string());
             qb.push(")");
         }
 
-        if let Some(status) = filter.status.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(status) = super::non_empty(&filter.status) {
             clause(qb);
             qb.push("status = ");
             qb.push_bind(status.to_string());
+        }
+
+        if let Some(role) = super::non_empty(&filter.role) {
+            clause(qb);
+            qb.push("role = ");
+            qb.push_bind(role.to_string());
+        }
+
+        match super::non_empty(&filter.group_id) {
+            Some("none") => {
+                clause(qb);
+                qb.push(
+                    "NOT EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = users.id)",
+                );
+            }
+            Some(group_id) => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = users.id AND m.group_id = ");
+                qb.push_bind(group_id.to_string());
+                qb.push(")");
+            }
+            None => {}
+        }
+
+        if let Some(mode) = super::non_empty(&filter.access_mode) {
+            clause(qb);
+            qb.push("access_mode = ");
+            qb.push_bind(mode.to_string());
+        }
+
+        match super::non_empty(&filter.grant) {
+            Some("active") => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM access_grants a WHERE a.user_id = users.id AND a.expires_at > ");
+                qb.push_bind(filter.now_ms);
+                qb.push(")");
+            }
+            Some("expired") => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM access_grants a WHERE a.user_id = users.id) AND NOT EXISTS (SELECT 1 FROM access_grants a WHERE a.user_id = users.id AND a.expires_at > ");
+                qb.push_bind(filter.now_ms);
+                qb.push(")");
+            }
+            Some("none") => {
+                clause(qb);
+                qb.push("NOT EXISTS (SELECT 1 FROM access_grants a WHERE a.user_id = users.id)");
+            }
+            _ => {}
+        }
+
+        match super::non_empty(&filter.feishu) {
+            Some("bound") => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM external_identities e WHERE e.user_id = users.id AND e.provider = 'feishu')");
+            }
+            Some("unbound") => {
+                clause(qb);
+                qb.push("NOT EXISTS (SELECT 1 FROM external_identities e WHERE e.user_id = users.id AND e.provider = 'feishu')");
+            }
+            _ => {}
+        }
+
+        match super::non_empty(&filter.presence) {
+            Some("online") => {
+                clause(qb);
+                qb.push("EXISTS (SELECT 1 FROM peers p WHERE p.user_id = users.id AND p.status = 'online')");
+            }
+            Some("offline") => {
+                clause(qb);
+                qb.push("NOT EXISTS (SELECT 1 FROM peers p WHERE p.user_id = users.id AND p.status = 'online')");
+            }
+            _ => {}
+        }
+
+        if let Some(from) = filter.created_from {
+            clause(qb);
+            qb.push("created_at >= ");
+            qb.push_bind(from);
+        }
+        if let Some(to) = filter.created_to {
+            clause(qb);
+            qb.push("created_at <= ");
+            qb.push_bind(to);
+        }
+        if filter.never_logged_in {
+            clause(qb);
+            qb.push("last_login_at IS NULL");
+        }
+        if let Some(from) = filter.last_login_from {
+            clause(qb);
+            qb.push("last_login_at >= ");
+            qb.push_bind(from);
+        }
+        if let Some(to) = filter.last_login_to {
+            clause(qb);
+            qb.push("last_login_at <= ");
+            qb.push_bind(to);
         }
     }
 }
@@ -920,13 +1095,7 @@ mod tests {
     }
 
     fn filter_default() -> UserListFilter {
-        UserListFilter {
-            search: None,
-            status: None,
-            order_by: OrderByColumn::CreatedAt,
-            page: 1,
-            page_size: 20,
-        }
+        UserListFilter::default()
     }
 
     #[test]

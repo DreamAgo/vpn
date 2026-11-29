@@ -22,6 +22,7 @@ import {
 
 import { getAccessToken } from '@/services/http';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { SettingsPage } from '@/components/SettingsPage';
 
 const { Paragraph, Text } = Typography;
 
@@ -194,26 +195,13 @@ export function ConnectionGuidePage() {
   };
 
   return (
-    <div style={{ maxWidth: 900 }}>
-      <div style={{ marginBottom: 18 }}>
-        <span className="bp-eyebrow">接入说明</span>
-        <div
-          style={{
-            fontSize: 28,
-            fontWeight: 700,
-            marginTop: 8,
-            color: 'var(--ink)',
-          }}
-        >
-          接入指南
-        </div>
-        <Paragraph style={{ color: 'var(--ink-soft)', marginTop: 8, marginBottom: 0 }}>
-          客户端为<Text style={{ color: 'var(--accent)' }}>零安装单程序</Text>，内置 WireGuard 数据面——
+    <SettingsPage
+      title="接入指南"
+      width={900}
+      description={<>客户端为<Text style={{ color: 'var(--accent)' }}>零安装单程序</Text>，内置 WireGuard 数据面——
           <Text style={{ color: 'var(--ink)' }}>无需</Text>另装 <Text code>wireguard-tools</Text> 等任何依赖。
-          用管理员分配的账号登录即可接入。
-        </Paragraph>
-      </div>
-
+          用管理员分配的账号登录即可接入。</>}
+    >
       <Space direction="vertical" size={18} style={{ width: '100%' }}>
         {/* 方式一：macOS 桌面端 */}
         <Card>
@@ -294,6 +282,6 @@ export function ConnectionGuidePage() {
           </Space>
         </Card>
       </Space>
-    </div>
+    </SettingsPage>
   );
 }

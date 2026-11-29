@@ -182,6 +182,8 @@ fn build_filter(query: &AuditLogQuery, now_ms: i64) -> AuditLogFilter {
         user_id: query.user_id.clone(),
         username: query.username.clone(),
         action: query.action.clone(),
+        ip: query.ip.clone(),
+        keyword: query.keyword.clone(),
         page,
         page_size,
     }
@@ -373,6 +375,8 @@ mod tests {
             user_id: None,
             username: None,
             action: None,
+            ip: None,
+            keyword: None,
             page: None,
             page_size: None,
         };
@@ -395,6 +399,8 @@ mod tests {
             user_id: Some("u1".to_string()),
             username: Some("alice".to_string()),
             action: Some("user_create".to_string()),
+            ip: None,
+            keyword: None,
             page: Some(2),
             page_size: Some(50),
         };
@@ -417,6 +423,8 @@ mod tests {
             user_id: None,
             username: None,
             action: None,
+            ip: None,
+            keyword: None,
             page: None,
             page_size: None,
         };
@@ -436,6 +444,8 @@ mod tests {
             user_id: None,
             username: None,
             action: None,
+            ip: None,
+            keyword: None,
             page: Some(0),
             page_size: Some(9999),
         };

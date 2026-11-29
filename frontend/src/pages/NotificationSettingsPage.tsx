@@ -30,13 +30,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs from 'dayjs';
 
 import { systemApi } from '@/services/auth';
+import { SettingsPage } from '@/components/SettingsPage';
 import type {
   EmailNotificationSettings,
   UpdateEmailNotificationSettingsRequest,
   NotificationEventView,
 } from '@/types/api';
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
 
 const defaultAccessExpiryTemplate = {
   subject: '易链通知：VPN 网络授权即将到期',
@@ -239,14 +240,11 @@ export function NotificationSettingsPage() {
   ];
 
   return (
-    <div>
-      <div className="page-heading">
-        <div>
-          <span className="bp-eyebrow">事件通知</span>
-          <Title level={4} style={{ margin: '6px 0 0' }}>
-            邮件通知设置
-          </Title>
-        </div>
+    <SettingsPage
+      title="通知设置"
+      description="邮件、通用 Webhook、飞书 / 钉钉机器人等通知渠道与发送历史"
+      sections={[{ id: 'notify-config', title: '通知配置' }, { id: 'notify-history', title: '通知历史' }]}
+      extra={
         <Button
           type="primary"
           icon={<SaveOutlined />}
@@ -255,8 +253,8 @@ export function NotificationSettingsPage() {
         >
           保存配置
         </Button>
-      </div>
-
+      }
+    >
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
         <Alert
           showIcon
@@ -265,7 +263,7 @@ export function NotificationSettingsPage() {
           description="审批通过邮件发送给申请人的飞书企业邮箱，不使用下方管理员收件人。普通节点离线不会发送邮件；静默期内同一网关同一事件不会重复发送，历史里会记录 skipped。"
         />
 
-        <Card loading={isLoading}>
+        <Card id="notify-config" loading={isLoading}>
           <Form
             form={form}
             layout="vertical"
@@ -505,6 +503,7 @@ export function NotificationSettingsPage() {
         </Card>
 
         <Card
+          id="notify-history"
           title="通知历史"
           extra={
             <Button onClick={() => queryClient.invalidateQueries({ queryKey: ['notification-events'] })}>
@@ -522,7 +521,7 @@ export function NotificationSettingsPage() {
           />
         </Card>
       </Space>
-    </div>
+    </SettingsPage>
   );
 }
 
