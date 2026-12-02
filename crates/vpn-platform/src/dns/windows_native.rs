@@ -16,7 +16,7 @@ use std::{
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, NO_ERROR, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, NO_ERROR, STILL_ACTIVE},
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS,
@@ -30,8 +30,8 @@ use windows_sys::{
             },
             SystemInformation::GetSystemDirectoryW,
             Threading::{
-                GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
-                WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
     },
@@ -392,7 +392,12 @@ fn process_liveness(pid: u32, ticks: u64) -> Liveness {
             };
         }
         // An exited process stays openable while someone holds a handle to it.
-        let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        // GetExitCodeProcess only needs the limited query right that was granted
+        // (WaitForSingleObject would need SYNCHRONIZE and fail, reading every
+        // owner as exited). A failed query counts as running: never delete what
+        // we cannot prove dead.
+        let mut code = 0u32;
+        let running = GetExitCodeProcess(handle, &mut code) == 0 || code == STILL_ACTIVE as u32;
         let started = creation_ticks(handle);
         CloseHandle(handle);
         if running && started == Some(ticks) {
@@ -751,13 +756,18 @@ mod tests {
             rr::{rdata::A, RData, Record, RecordType},
         };
         let root = RegKey::predef(HKEY_LOCAL_MACHINE);
+        // CI runners are elevated with port 53 free: a skip there would hide a
+        // broken takeover, so fail instead.
+        let in_ci = std::env::var_os("CI").is_some();
         let Ok((base, _)) = root.create_subkey_with_flags(POLICY_PATH, KEY_ALL_ACCESS) else {
+            assert!(!in_ci, "NRPT registry needs elevation");
             eprintln!("skipped: NRPT registry needs elevation");
             return;
         };
         let socket = match tokio::net::UdpSocket::bind("127.0.0.1:53").await {
             Ok(socket) => socket,
             Err(error) => {
+                assert!(!in_ci, "cannot bind local DNS responder: {error}");
                 eprintln!("skipped: cannot bind local DNS responder: {error}");
                 return;
             }
