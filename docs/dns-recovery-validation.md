@@ -74,3 +74,15 @@ Resolve-DnsName example.com
 - 使用 `SCDynamicStoreCopyMultiple` 按完整键名查询，空字典表示键不存在，NULL 表示查询失败。查询失败回退原清理流程；每次重新检查，不缓存状态，不修改其他网络服务配置。
 - 本机执行平台库测试：36 项通过、2 项既有真机测试忽略，包括原生查询存在/不存在键的只读测试。macOS 平台/CLI Clippy 和桌面编译通过；完整 VPN 连接耗时仍需实测。
 - 依据：[Apple SCDynamicStoreCopyMultiple](https://developer.apple.com/documentation/systemconfiguration/scdynamicstorecopymultiple(_:_:_:))。
+
+## Windows 原生 DNS 接管（2026-12-02，待真机验证）
+
+WMI/CIM 慢的机器上，PowerShell 租约（`Get-/Add-DnsClientNrptRule`、`Set-DnsClientServerAddress`）每次超过 30 秒，DNS 接管反复失败，内网域名无法解析。接管、释放与遗留清理改为原生实现，PowerShell 只在旧系统或原生失败时回退：
+
+- 接管：`SetInterfaceDnsSettings` 设置 VPN 网卡 DNS；NRPT `.` 规则直接写入 `DnsPolicyConfig` 下随机 GUID 的易失性子键，值布局与 `Add-DnsClientNrptRule` 一致（`Version`=2、`Name`、`GenericDNSServers`、`ConfigOptions`=8、`Comment`、`DisplayName`=`yilian-dns-lease:<PID>:<启动时间>`），随后 `DnsFlushResolverCache`。
+- 崩溃兜底：写规则前启动 cmd.exe 守护进程（仅用 findstr/reg.exe/ipconfig.exe，不碰 WMI），客户端进程退出导致管道 EOF 时删除该规则并刷新缓存。正常释放先结束守护进程，再删规则、重置网卡 DNS、刷新缓存。
+- 健康检查：规则被删除或守护进程退出视为接管失效，恢复后重新接管。释放失败保留租约供下次重试，不误报成功。
+- 遗留清理：枚举产品规则（`Comment` 或 `DisplayName` 前缀），以 `OpenProcess` + 进程创建时间判断属主是否存活（与 PowerShell `StartTime.Ticks` 兼容，旧版规则同样识别）；只删属主已退出的规则，无法访问的进程视为存活。仍有活动产品规则时拒绝接管，且不回退 PowerShell。
+- `SetInterfaceDnsSettings` 不可用（Windows 10 2004 之前）或原生步骤出错时，回退原 PowerShell 租约。
+
+Windows CI（管理员运行）新增端到端测试：在私有命名空间 `.yilian-nrpt-test.example` 写入仅注册表的 NRPT 规则，指向本地 127.0.0.1:53 应答器，验证系统解析生效、删除后失效；无管理员权限或 53 端口被占用时跳过。真机仍需验证：慢 WMI 机器上接管耗时、强制结束客户端后守护进程清理、快速启动/休眠场景。
