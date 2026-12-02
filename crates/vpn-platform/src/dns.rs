@@ -23,7 +23,7 @@ use crate::{PlatformError, Result};
 #[cfg(target_os = "macos")]
 mod macos_preflight;
 #[cfg(target_os = "windows")]
-mod windows_preflight;
+mod windows_native;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 // Each Windows operation gets its own budget, including PowerShell/CIM cold start.
@@ -68,7 +68,61 @@ pub struct DnsSession {
     interface_name: String,
     active: bool,
     #[cfg(target_os = "windows")]
-    lease: Option<tokio::process::Child>,
+    lease: Option<WindowsLease>,
+}
+
+/// Native registry/API takeover; the PowerShell lease only on old Windows or
+/// when the native path fails.
+#[cfg(target_os = "windows")]
+enum WindowsLease {
+    Native(windows_native::NativeLease),
+    Script(tokio::process::Child),
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsLease {
+    fn alive(&mut self) -> Result<bool> {
+        Ok(match self {
+            Self::Native(lease) => lease.alive(),
+            Self::Script(child) => child.try_wait()?.is_none(),
+        })
+    }
+
+    /// On failure the lease is handed back so the next restore retries it: stale
+    /// cleanup never removes a rule whose owner (this process) is still alive.
+    async fn release(self) -> std::result::Result<(), (Option<Self>, PlatformError)> {
+        match self {
+            Self::Native(mut lease) => {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let result = lease.release();
+                    (lease, result)
+                })
+                .await;
+                match outcome {
+                    Ok((_, Ok(()))) => Ok(()),
+                    Ok((lease, Err(error))) => Err((
+                        Some(Self::Native(lease)),
+                        PlatformError::command("dns lease", format!("释放 DNS 接管失败：{error}")),
+                    )),
+                    Err(error) => Err((
+                        None,
+                        PlatformError::command("dns lease", format!("释放 DNS 接管异常：{error}")),
+                    )),
+                }
+            }
+            Self::Script(mut child) => {
+                drop(child.stdin.take());
+                // Reap the lease before a replacement can reuse the interface.
+                match timeout(WINDOWS_COMMAND_TIMEOUT, child.wait()).await {
+                    Ok(Ok(status)) if status.success() => {}
+                    _ => {
+                        let _ = child.kill().await;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl DnsSession {
@@ -77,14 +131,10 @@ impl DnsSession {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
-        if let Some(mut lease) = self.lease.take() {
-            drop(lease.stdin.take());
-            // Reap the lease before a replacement can reuse the interface.
-            match timeout(WINDOWS_COMMAND_TIMEOUT, lease.wait()).await {
-                Ok(Ok(status)) if status.success() => {}
-                _ => {
-                    let _ = lease.kill().await;
-                }
+        if let Some(lease) = self.lease.take() {
+            if let Err((lease, error)) = lease.release().await {
+                self.lease = lease;
+                return Err(error);
             }
         }
         run_commands(cleanup_commands(
@@ -116,8 +166,8 @@ pub async fn apply_dns(ifindex: u32, settings: &ClientDnsSettings) -> Result<Opt
     let interface_name = interface_name(ifindex)?;
     run_commands(cleanup_commands(platform, ifindex, &interface_name)).await?;
     #[cfg(target_os = "windows")]
-    let (applied, lease) = match start_windows_lease(ifindex, server).await {
-        Ok(child) => (Ok(()), Some(child)),
+    let (applied, lease) = match start_windows_dns(ifindex, server).await {
+        Ok(lease) => (Ok(()), Some(lease)),
         Err(error) => (Err(error), None),
     };
     #[cfg(not(target_os = "windows"))]
@@ -147,6 +197,41 @@ fn windows_lease_script(ifindex: u32, server: Ipv4Addr) -> String {
     include_str!("dns/windows_lease.ps1")
         .replace("__IFINDEX__", &ifindex.to_string())
         .replace("__SERVER__", &server.to_string())
+}
+
+#[cfg(target_os = "windows")]
+async fn start_windows_dns(ifindex: u32, server: Ipv4Addr) -> Result<WindowsLease> {
+    let started = Instant::now();
+    let native =
+        tokio::task::spawn_blocking(move || windows_native::NativeLease::start(ifindex, server))
+            .await
+            .map_err(|error| PlatformError::command("dns lease", error.to_string()))?;
+    match native {
+        Ok(Some(lease)) => {
+            tracing::info!(
+                stage = "dns_lease",
+                backend = "native",
+                elapsed_ms = started.elapsed().as_millis(),
+                "已原生接管系统 DNS"
+            );
+            return Ok(WindowsLease::Native(lease));
+        }
+        Ok(None) => tracing::info!(
+            stage = "dns_lease",
+            "系统不支持原生网卡 DNS 接口，使用 PowerShell 接管"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(PlatformError::command("dns lease", error.to_string()));
+        }
+        Err(error) => tracing::warn!(
+            stage = "dns_lease",
+            %error,
+            "原生接管 DNS 失败，回退 PowerShell"
+        ),
+    }
+    start_windows_lease(ifindex, server)
+        .await
+        .map(WindowsLease::Script)
 }
 
 #[cfg(target_os = "windows")]
@@ -275,8 +360,11 @@ impl DnsMaintenance for SystemDns {
         #[cfg(target_os = "windows")]
         if let Some(session) = self.session.as_mut() {
             if let Some(lease) = session.lease.as_mut() {
-                if lease.try_wait()?.is_some() {
-                    return Err(PlatformError::command("dns lease", "DNS 租约进程意外退出"));
+                if !lease.alive()? {
+                    return Err(PlatformError::command(
+                        "dns lease",
+                        "DNS 接管已失效（规则被移除或守护进程退出）",
+                    ));
                 }
             }
         }
@@ -421,7 +509,7 @@ fn cleanup_needed(check: CleanupCheck) -> std::io::Result<bool> {
         #[cfg(target_os = "macos")]
         CleanupCheck::MacosDynamicStore => macos_preflight::needed(),
         #[cfg(target_os = "windows")]
-        CleanupCheck::Policy | CleanupCheck::Interface(_) => windows_preflight::needed(check),
+        CleanupCheck::Policy | CleanupCheck::Interface(_) => windows_native::needed(check),
         // Platform-mismatched specs must not be silently skipped.
         _ => Ok(true),
     }
