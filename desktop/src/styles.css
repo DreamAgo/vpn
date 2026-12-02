@@ -86,7 +86,8 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  border-radius: 18px;
+  /* 由 window_shape.rs 按平台给出，与系统窗口投影的形状一致；浏览器预览默认 18px。 */
+  border-radius: var(--window-radius, 18px);
   overflow: hidden;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.94)),
@@ -1060,7 +1061,7 @@ button:disabled {
   .app-shell {
     padding: 10px;
     gap: 10px;
-    border-radius: 14px;
+    border-radius: min(var(--window-radius, 18px), 14px);
   }
 
   .appbar {

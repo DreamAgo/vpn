@@ -210,6 +210,16 @@ export function hideWindow(): Promise<void> {
   return invoke<void>("hide_window");
 }
 
+export function windowCornerRadius(): Promise<number | null> {
+  if (!isTauriRuntime()) return Promise.resolve(null);
+  return invoke<number>("window_corner_radius");
+}
+
+export function refreshWindowShadow(): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("refresh_window_shadow");
+}
+
 export function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return Promise.resolve();
   return invoke<void>("quit_app");
