@@ -4,6 +4,8 @@
 //! WireGuard 提供。协议不兼容 swgp-go，且不包含 session id 或外层序号。
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
@@ -116,6 +118,7 @@ pub struct Codec {
     mode: Mode,
     keys: DerivedKeys,
     max_datagram: usize,
+    clock_offset: Option<Arc<AtomicI64>>,
 }
 
 impl std::fmt::Debug for Codec {
@@ -123,6 +126,7 @@ impl std::fmt::Debug for Codec {
         f.debug_struct("Codec")
             .field("mode", &self.mode)
             .field("max_datagram", &self.max_datagram)
+            .field("clock_offset_secs", &self.clock_offset_secs())
             .finish_non_exhaustive()
     }
 }
@@ -161,7 +165,29 @@ impl Codec {
             mode,
             keys: DerivedKeys { aes, aead },
             max_datagram,
+            clock_offset: None,
         })
+    }
+
+    /// 以 `本机时间 + offset`（秒）作为握手时间戳的写入与校验基准。
+    ///
+    /// 用于本机系统时间不准、但已从对端（如控制面 HTTP `Date`）得知时间差的一侧：
+    /// 两个方向的编解码器共享同一偏移，即可在系统时钟偏差超过 [`CLOCK_SKEW`] 时
+    /// 仍与时间准确的对端互通。偏移在每次编解码时读取，系统对时后调用方更新它即可，
+    /// 不必重建编解码器。服务端不设置，保持 0。
+    pub fn with_clock_offset(mut self, offset_secs: Arc<AtomicI64>) -> Self {
+        self.clock_offset = Some(offset_secs);
+        self
+    }
+
+    fn clock_offset_secs(&self) -> i64 {
+        self.clock_offset
+            .as_ref()
+            .map_or(0, |offset| offset.load(Ordering::Relaxed))
+    }
+
+    fn now(&self) -> Result<u64, ObfsError> {
+        Ok(unix_seconds()?.saturating_add_signed(self.clock_offset_secs()))
     }
 
     /// 编码一个已由 boringtun 生成的 WireGuard UDP 数据报。
@@ -212,7 +238,7 @@ impl Codec {
         let old_len = plaintext.len();
         plaintext.resize(old_len + padding_len, 0);
         OsRng.fill_bytes(&mut plaintext[old_len..]);
-        plaintext.extend_from_slice(&unix_seconds()?.to_be_bytes());
+        plaintext.extend_from_slice(&self.now()?.to_be_bytes());
         plaintext.extend_from_slice(&(packet.len() as u16).to_be_bytes());
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
@@ -276,7 +302,7 @@ impl Codec {
                 .try_into()
                 .map_err(|_| ObfsError::InvalidLength)?,
         );
-        check_timestamp(timestamp)?;
+        check_timestamp_at(timestamp, self.now()?)?;
         let original_len = u16::from_be_bytes(
             plaintext[metadata + 8..]
                 .try_into()
@@ -307,7 +333,7 @@ impl Codec {
         let packet_offset = if packet_type == 4 {
             2
         } else {
-            plaintext[2..10].copy_from_slice(&unix_seconds()?.to_be_bytes());
+            plaintext[2..10].copy_from_slice(&self.now()?.to_be_bytes());
             10
         };
         plaintext[packet_offset..packet_offset + packet.len()].copy_from_slice(packet);
@@ -364,7 +390,7 @@ impl Codec {
                 .try_into()
                 .map_err(|_| ObfsError::InvalidLength)?,
         );
-        check_timestamp(timestamp)?;
+        check_timestamp_at(timestamp, self.now()?)?;
         let packet = &plaintext[10..10 + original_len];
         let packet_type = validate_wireguard(packet, self.max_datagram)?;
         if packet_type == 4 {
@@ -409,10 +435,6 @@ fn unix_seconds() -> Result<u64, ObfsError> {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
         .map_err(|_| ObfsError::ClockSkew)
-}
-
-fn check_timestamp(timestamp: u64) -> Result<(), ObfsError> {
-    check_timestamp_at(timestamp, unix_seconds()?)
 }
 
 fn check_timestamp_at(timestamp: u64, now: u64) -> Result<(), ObfsError> {
@@ -543,6 +565,50 @@ mod tests {
         let mut replay = ReplayCache::new();
         codec.decode(&encoded, &mut replay).unwrap();
         assert_eq!(codec.decode(&encoded, &mut replay), Err(ObfsError::Replay));
+    }
+
+    #[test]
+    fn clock_offset_lets_a_skewed_peer_interoperate_in_both_modes() {
+        // A peer whose system clock is 100s behind corrects by +100s on both of its codecs.
+        for mode in [Mode::LowOverheadV1, Mode::ParanoidV1] {
+            let codec = |direction| Codec::new(&[7u8; 32], mode, direction, 1458).unwrap();
+            let offset = Arc::new(AtomicI64::new(100));
+            let corrected = codec(Direction::ClientToServer).with_clock_offset(offset.clone());
+            let accurate = codec(Direction::ClientToServer);
+            let handshake = packet(1);
+            let encoded = corrected.encode(&handshake).unwrap();
+            assert_eq!(
+                accurate.decode(&encoded, &mut ReplayCache::new()),
+                Err(ObfsError::ClockSkew),
+                "{mode:?}: an uncorrected receiver must still reject the skew"
+            );
+            let decoded = corrected.decode(&encoded, &mut ReplayCache::new());
+            assert_eq!(decoded.as_deref(), Ok(handshake.as_slice()), "{mode:?}");
+            // Once the system clock is fixed and the offset reset, the same codec
+            // stamps accurate time again.
+            offset.store(0, Ordering::Relaxed);
+            let encoded = corrected.encode(&handshake).unwrap();
+            assert_eq!(
+                accurate
+                    .decode(&encoded, &mut ReplayCache::new())
+                    .as_deref(),
+                Ok(handshake.as_slice()),
+                "{mode:?}"
+            );
+            // Data packets carry no timestamp and are unaffected by the offset.
+            let data = packet(4);
+            let encoded = codec(Direction::ClientToServer)
+                .with_clock_offset(Arc::new(AtomicI64::new(-100)))
+                .encode(&data)
+                .unwrap();
+            assert_eq!(
+                accurate
+                    .decode(&encoded, &mut ReplayCache::new())
+                    .as_deref(),
+                Ok(data.as_slice()),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

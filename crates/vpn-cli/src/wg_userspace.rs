@@ -402,10 +402,13 @@ fn build_obfs_runtime(transport: &TunnelTransport) -> CliResult<ObfsRuntime> {
         ObfsMode::ParanoidV1 => Mode::ParanoidV1,
     };
     let max_datagram = usize::from(transport.path_mtu - IP_UDP_OVERHEAD);
+    // 两个方向用同一校正：发出的握手按服务端时间打戳，收到的按服务端时间校验。
     let encoder = Codec::new(&psk, mode, Direction::ClientToServer, max_datagram)
-        .map_err(|error| CliError::Invalid(error.to_string()))?;
+        .map_err(|error| CliError::Invalid(error.to_string()))?
+        .with_clock_offset(transport.clock_offset.clone());
     let decoder = Codec::new(&psk, mode, Direction::ServerToClient, max_datagram)
-        .map_err(|error| CliError::Invalid(error.to_string()))?;
+        .map_err(|error| CliError::Invalid(error.to_string()))?
+        .with_clock_offset(transport.clock_offset.clone());
     Ok(ObfsRuntime {
         encoder,
         decoder,
@@ -1802,6 +1805,7 @@ mod tests {
             mode: ObfsMode::ParanoidV1,
             psk: Zeroizing::new(base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
             path_mtu: 1500,
+            clock_offset: Default::default(),
         };
         let fixed = NetworkSettings::default();
         assert_eq!(tunnel_mtu(Some(&transport), &fixed).unwrap(), 1360);
