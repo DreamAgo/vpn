@@ -12,6 +12,7 @@ mod manager;
 mod observability;
 mod status_events;
 mod updates;
+mod window_shape;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -105,6 +106,7 @@ pub(crate) fn show_window(app: &tauri::AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        window_shape::refresh_shadow(&win);
     }
 }
 
@@ -112,6 +114,19 @@ pub(crate) fn show_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn hide_window(window: tauri::Window) {
     let _ = window.hide();
+}
+
+/// 主窗口卡片应使用的圆角（CSS 像素），与系统原生投影的形状一致，见 `window_shape.rs`。
+#[tauri::command]
+fn window_corner_radius(radius: tauri::State<'_, window_shape::WindowRadius>) -> f64 {
+    radius.0
+}
+
+/// macOS：页面首帧绘制后重新计算原生投影。窗口在页面绘制前显示时，
+/// 系统按全透明内容算出的投影为空；绘制后按圆角卡片重新计算。其他平台为空操作。
+#[tauri::command]
+fn refresh_window_shadow(window: tauri::WebviewWindow) {
+    window_shape::refresh_shadow(&window);
 }
 
 /// 请求退出整个 App；ExitRequested 统一负责先断开 VPN。
@@ -246,6 +261,8 @@ pub fn run() {
             commands::diagnostics_info,
             commands::read_recent_logs,
             hide_window,
+            refresh_window_shadow,
+            window_corner_radius,
             quit_app,
             sync_tray_state,
         ])
@@ -280,6 +297,13 @@ pub fn run() {
             // 托盘图标与之并存（托盘独立于激活策略）。
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+            // 透明无边框窗口：按平台确定圆角并让原生投影贴合卡片，不再露出直角或错位的阴影/边框。
+            let radius = app
+                .get_webview_window("main")
+                .map(|win| window_shape::apply(&win))
+                .unwrap_or(18.0);
+            app.manage(window_shape::WindowRadius(radius));
 
             // macOS accessory 应用默认不带「编辑」菜单，导致输入框 Cmd+C/V/X/A 全部失效
             // （没有菜单项提供这些 key equivalent，WKWebView 收不到标准编辑命令）。

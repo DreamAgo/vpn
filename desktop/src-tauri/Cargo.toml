@@ -48,6 +48,13 @@ tauri-plugin-autostart = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# 主窗口圆角与原生投影贴合（window_shape.rs）：macOS 裁 AppKit 内容层，Windows 请求 DWM 圆角。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Graphics_Dwm"] }
+
 [features]
 # This feature is used for production builds where `devUrl` is not used.
 custom-protocol = ["tauri/custom-protocol"]
