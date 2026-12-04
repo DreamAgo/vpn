@@ -534,8 +534,8 @@ fn apply_secret(
 }
 
 fn validate_redirect_uri(raw: &str) -> std::result::Result<(), String> {
-    let uri = Url::parse(raw).map_err(|_| "飞书回调地址必须是合法 HTTPS URL".to_string())?;
-    if uri.scheme() != "https"
+    let uri = Url::parse(raw).map_err(|_| "飞书回调地址必须是合法 HTTP/HTTPS URL".to_string())?;
+    if !matches!(uri.scheme(), "http" | "https")
         || uri.host_str().is_none()
         || !uri.username().is_empty()
         || uri.password().is_some()
@@ -544,7 +544,7 @@ fn validate_redirect_uri(raw: &str) -> std::result::Result<(), String> {
         || uri.path() != "/api/v1/auth/feishu/callback"
     {
         return Err(
-            "飞书回调地址必须使用 HTTPS、不得包含凭证/query/fragment，且路径必须为 /api/v1/auth/feishu/callback"
+            "飞书回调地址必须使用 HTTP/HTTPS、不得包含凭证/query/fragment，且路径必须为 /api/v1/auth/feishu/callback"
                 .to_string(),
         );
     }
@@ -585,6 +585,21 @@ mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::str::FromStr;
+
+    #[test]
+    fn callback_allows_http_without_relaxing_its_shape() {
+        assert!(
+            validate_redirect_uri("http://vpn.example:8080/api/v1/auth/feishu/callback").is_ok()
+        );
+        for bad in [
+            "ftp://vpn.example/api/v1/auth/feishu/callback",
+            "http://u:p@vpn.example/api/v1/auth/feishu/callback",
+            "http://vpn.example/other",
+            "http://vpn.example/api/v1/auth/feishu/callback?q=1",
+        ] {
+            assert!(validate_redirect_uri(bad).is_err());
+        }
+    }
 
     #[test]
     fn contact_event_credentials_survive_disabled_approval() {

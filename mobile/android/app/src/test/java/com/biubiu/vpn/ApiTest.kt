@@ -6,6 +6,14 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 
 class ApiTest {
+    @Test fun explicitHttpOriginIsAcceptedButUnsafeAddressesAreRejected() {
+        assertEquals("http://vpn.example:8080", Api.validServer(" http://vpn.example:8080/ "))
+        assertEquals("https://vpn.example", Api.validServer("vpn.example"))
+        for (bad in listOf("ftp://vpn.example", "http://u:p@vpn.example", "http://vpn.example/path", "http://vpn.example?q=1", "http://vpn.example#x")) {
+            try { Api.validServer(bad); fail(bad) } catch (_: IllegalArgumentException) {} catch (_: java.net.MalformedURLException) {}
+        }
+    }
+
     private class MemoryStore : CredentialStore {
         var value = JSONObject().put("server", "https://example.com").put("access", "old").put("refresh", "refresh").put("public", "public")
         var writes = 0

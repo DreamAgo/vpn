@@ -491,3 +491,56 @@ async fn proactive_refresh_failure_does_not_send_stale_heartbeat() {
     };
     assert!(client.heartbeat(&req).await.unwrap_err().is_token_expired());
 }
+
+#[tokio::test]
+async fn http_identity_is_sent_but_cross_origin_redirects_never_receive_credentials() {
+    let source = MockServer::start().await;
+    let other = MockServer::start().await;
+    let key = "a".repeat(64);
+    Mock::given(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok_envelope(LoginResponse {
+                access_token: "private-access".into(),
+                refresh_token: "private-refresh".into(),
+                access_expires_in: 900,
+                must_change_password: false,
+            })),
+        )
+        .mount(&source)
+        .await;
+    Mock::given(path("/api/v1/peers/heartbeat"))
+        .and(header("x-vpn-device-key", key.as_str()))
+        .and(header("authorization", "Bearer private-access"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("{}/capture", other.uri())),
+        )
+        .expect(1)
+        .mount(&source)
+        .await;
+    let client = ApiClient::new(source.uri())
+        .unwrap()
+        .with_device_key(&key)
+        .unwrap();
+    client.login("alice", "pw").await.unwrap();
+    assert!(client
+        .heartbeat(&vpn_api_types::peer::PeerHeartbeatRequest {
+            endpoint: None,
+            wg_public_key: None,
+            rtt_ms: None,
+            loss_pct: None
+        })
+        .await
+        .is_err());
+    assert!(other.received_requests().await.unwrap().is_empty());
+    source.reset().await;
+    Mock::given(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("{}/capture", other.uri())),
+        )
+        .mount(&source)
+        .await;
+    assert!(client.login("alice", "private-password").await.is_err());
+    assert!(other.received_requests().await.unwrap().is_empty());
+}

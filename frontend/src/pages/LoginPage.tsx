@@ -8,7 +8,7 @@
  * - 错误码映射：1001 凭据错误、1003 账号锁定、1004 账号禁用
  */
 import { useEffect } from 'react';
-import { Form, Input, Button, App } from 'antd';
+import { Form, Input, Button, App, Alert } from 'antd';
 import { LockOutlined, UserOutlined } from '@ant-design/icons';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
@@ -138,6 +138,14 @@ export function LoginPage() {
           安全接入管理
         </div>
 
+        {window.location.protocol === 'http:' && (
+          <Alert
+            type="warning"
+            showIcon
+            message="当前使用 HTTP，密码和令牌将明文传输，请仅在可信网络中登录。"
+            style={{ marginBottom: 16 }}
+          />
+        )}
         <Form<FormValues> layout="vertical" autoComplete="off" onFinish={(values) => mutation.mutate(values)}>
           <Form.Item name="username" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}>
             <Input prefix={<UserOutlined />} placeholder="admin" size="large" autoFocus />

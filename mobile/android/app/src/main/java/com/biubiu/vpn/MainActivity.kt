@@ -176,6 +176,7 @@ class MainActivity : Activity() {
         design.gap(login, 16)
         design.text(login, "服务地址", 12f, design.muted)
         server = design.field(login, "https://vpn.example.com", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        design.text(login, "选择 HTTP 会明文传输密码、令牌和密钥，请仅在可信网络中使用。", 12f, design.muted)
         mutableButtons.add(design.button(login, "使用飞书登录", true) { feishuLogin() })
         design.text(login, "或使用账号密码", 12f, design.muted).also(design::centered)
         username = design.field(login, "账号", InputType.TYPE_CLASS_TEXT)
@@ -315,7 +316,8 @@ class MainActivity : Activity() {
     } }
     private fun serverSheet() { sheet("服务地址") { box ->
         design.text(box, connectedServer, 16f, bold = true)
-        design.text(box, "更换服务需要退出当前账号，并在登录页填写新的 HTTPS 地址。", 13f, design.muted)
+        if (connectedServer.startsWith("http://")) design.text(box, "当前使用 HTTP，账号、令牌和密钥明文传输。", 13f, design.muted)
+        design.text(box, "更换服务需要退出当前账号，并在登录页填写新的 HTTP/HTTPS 地址。", 13f, design.muted)
         design.button(box, "更换服务并重新登录") { if (!busy) afterDisconnect { work("退出登录") { client -> client.logout(); ui { candidate = null; ready = null; reloadAccount(); server.text.clear(); sheetDialog?.dismiss() } } } }
     } }
     private fun updateSheet() { sheet("应用更新") { box ->

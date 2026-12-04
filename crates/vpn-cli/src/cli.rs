@@ -61,7 +61,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum UpdateAction {
-    /// 为 root 系统服务启用自动升级；服务端须通过公网 HTTPS 可达。
+    /// 为 root 系统服务启用自动升级；服务端须通过配置的 HTTP/HTTPS 地址可达。
     Install {
         #[arg(long)]
         server: String,

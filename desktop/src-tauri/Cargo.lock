@@ -6012,6 +6012,7 @@ dependencies = [
  "dirs 6.0.0",
  "libc",
  "objc2",
+ "reqwest 0.13.4",
  "semver",
  "serde",
  "serde_json",
