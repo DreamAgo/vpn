@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.net.URL
 import java.io.IOException
 import java.security.SecureRandom
-import javax.net.ssl.HttpsURLConnection
+import java.net.HttpURLConnection
 
 internal class GatewayPending : IOException("VPN 网关切换暂未就绪")
 private class GatewayListMissing : IOException("VPN 网关列表不可用")
@@ -18,7 +18,7 @@ class ApiError(val code: Int, message: String) : Exception(message) {
 /** One lock serializes refresh and all session changes; normal TLS verification stays enabled. */
 class Api(private val vault: CredentialStore, private val exchange: ((String, JSONObject, String?) -> JSONObject)? = null) {
     @Volatile var network: Network? = null
-    @Volatile private var connection: HttpsURLConnection? = null
+    @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var cancelled = false
     private var session = vault.read()
     private val commitLock = Any()
@@ -51,8 +51,7 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
         }
     }
     @Synchronized fun login(server: String, username: String, password: String): Boolean {
-        val url = URL(server.trim().trimEnd('/'))
-        require(url.protocol == "https" && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTPS 服务器地址（不含路径）" }
+        val url = URL(validServer(server))
         val previous = session
         session = JSONObject().put("server", url.toString().trimEnd('/'))
         try {
@@ -71,12 +70,13 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
         try { return once(path, body, false, method) } finally { session = previous }
     }
     @Synchronized fun acceptFeishu(server: String, response: JSONObject) {
+        val normalized = validServer(server)
         val previous = session
         try {
             val user = response.getString("username").also { require(it.isNotBlank()) }
             val login = response.getJSONObject("login")
-            val identity = deviceIdentity(server, user, previous)
-            session = JSONObject().put("server", server).put("username", user)
+            val identity = deviceIdentity(normalized, user, previous)
+            session = JSONObject().put("server", normalized).put("username", user)
                 .put("access", login.getString("access_token")).put("refresh", login.getString("refresh_token"))
                 .put("mustChange", login.optBoolean("must_change_password"))
             applyDeviceIdentity(identity)
@@ -99,8 +99,9 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
     }
     companion object {
         fun validServer(input: String): String {
-            val url = URL(input.trim().trimEnd('/'))
-            require(url.protocol == "https" && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTPS 服务器地址（不含路径）" }
+            val value = input.trim().trimEnd('/')
+            val url = URL(if (value.contains("://")) value else "https://$value")
+            require(url.protocol in setOf("http", "https") && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTP/HTTPS 服务器地址（不含路径）" }
             return url.toString().trimEnd('/')
         }
     }
@@ -162,7 +163,7 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             return response.optJSONObject("data") ?: JSONObject()
         }
         val physical = network ?: throw java.io.IOException("没有可用物理网络")
-        val conn = physical.openConnection(URL(session.getString("server") + "/api/v1" + path)) as HttpsURLConnection
+        val conn = physical.openConnection(URL(validServer(session.getString("server")) + "/api/v1" + path)) as HttpURLConnection
         connection = conn
         try {
             check(!cancelled) { "操作已取消" }

@@ -9,19 +9,19 @@ import java.io.File
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
-import javax.net.ssl.HttpsURLConnection
+import java.net.HttpURLConnection
 
 data class UpdatePackage(val server: String, val version: String, val name: String, val url: String, val size: Long, val digest: String, val notes: String)
 data class PackageIdentity(val name: String, val version: String?, val code: Long, val signers: Set<String>)
 
 class ClientUpdates(private val context: Context, private val network: Network? = null) {
     @Volatile private var cancelled = false
-    @Volatile private var connection: HttpsURLConnection? = null
+    @Volatile private var connection: HttpURLConnection? = null
     fun cancel() { cancelled = true; connection?.disconnect() }
     private fun checkActive() { check(!cancelled && !Thread.currentThread().isInterrupted) { "操作已取消" } }
-    private fun connection(url: String): HttpsURLConnection {
+    private fun connection(url: String): HttpURLConnection {
         checkActive()
-        return ((network ?: throw LocalFailure("没有可用网络")).openConnection(URL(url)) as HttpsURLConnection).also {
+        return ((network ?: throw LocalFailure("没有可用网络")).openConnection(URL(url)) as HttpURLConnection).also {
             connection = it; it.instanceFollowRedirects = false; it.connectTimeout = 10000; it.readTimeout = 10000
         }
     }
@@ -42,7 +42,7 @@ class ClientUpdates(private val context: Context, private val network: Network? 
         val files = UpdateFiles.create(File(context.cacheDir, "updates"))
         val part = files.part
         val ready = files.ready
-        var conn: HttpsURLConnection? = null
+        var conn: HttpURLConnection? = null
         try {
             conn = connection(update.url)
             require(conn.responseCode == 200)
@@ -102,13 +102,13 @@ class ClientUpdates(private val context: Context, private val network: Network? 
             if (matches.isEmpty()) throw LocalFailure("此版本尚无 Android 安装包")
             require(matches.size == 1) { "重复 Android 安装包" }
             val item = matches.single(); val url = URI(item.getString("url")); val base = URI(origin)
-            require(url.scheme == "https" && url.host.equals(base.host, true) && effectivePort(url) == effectivePort(base) && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null)
+            require(url.scheme == base.scheme && url.host.equals(base.host, true) && effectivePort(url) == effectivePort(base) && url.rawUserInfo == null && url.rawQuery == null && url.rawFragment == null)
             require(Regex("/updates/releases/[0-9a-fA-F-]{36}/${Regex.escape(name)}").matches(url.rawPath))
             val size = item.getLong("size"); require(size in 1..268435456)
             val digest = item.getString("digest"); require(Regex("sha256:[0-9a-fA-F]{64}").matches(digest))
             return UpdatePackage(origin, version, name, url.toString(), size, digest.removePrefix("sha256:").lowercase(), json.optString("notes").take(12000))
         }
-        private fun effectivePort(uri: URI) = if (uri.port == -1) 443 else uri.port
+        private fun effectivePort(uri: URI) = if (uri.port == -1) (if (uri.scheme == "https") 443 else 80) else uri.port
         private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
     }
 }

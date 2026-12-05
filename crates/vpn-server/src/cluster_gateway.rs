@@ -110,14 +110,17 @@ mod linux {
             let mut sync_url = Url::parse(&required("VPN_GATEWAY_CONTROL_URL")?)
                 .context("VPN_GATEWAY_CONTROL_URL 格式无效")?;
             ensure!(
-                sync_url.scheme() == "https"
+                matches!(sync_url.scheme(), "http" | "https")
                     && sync_url.path() == "/"
                     && sync_url.username().is_empty()
                     && sync_url.password().is_none()
                     && sync_url.query().is_none()
                     && sync_url.fragment().is_none(),
-                "VPN_GATEWAY_CONTROL_URL 必须是 HTTPS 源地址"
+                "VPN_GATEWAY_CONTROL_URL 必须是 HTTP/HTTPS 源地址"
             );
+            if sync_url.scheme() == "http" {
+                tracing::warn!("网关控制面使用 HTTP，令牌将明文传输，仅限可信网络");
+            }
             sync_url.set_path(&format!("/api/v1/cluster/agents/{id}/sync"));
 
             let token = read_secret("VPN_GATEWAY_TOKEN_FILE")?;

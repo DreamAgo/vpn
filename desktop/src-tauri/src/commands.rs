@@ -142,6 +142,7 @@ pub async fn disconnect(mgr: tauri::State<'_, Arc<VpnManager>>) -> Result<(), St
 #[tauri::command]
 pub async fn login(server: String, username: String, password: String) -> Result<(), String> {
     let repo = repo()?;
+    let server = validate_server_url(&server)?;
     run_login(&server, Some(&username), Some(&password), &repo)
         .await
         .map(|_| ())
@@ -169,6 +170,7 @@ pub async fn feishu_login(app: tauri::AppHandle, server: String) -> Result<(), S
     validate_authorization_url(&started.authorization_url)?;
     let authorization_url = url::Url::parse(&started.authorization_url)
         .map_err(|_| "服务端返回了无效的飞书授权地址".to_string())?;
+    let callback_server = url::Url::parse(&server).map_err(|e| e.to_string())?;
     let mut auth_window_builder = tauri::WebviewWindowBuilder::new(
         &app,
         FEISHU_AUTH_WINDOW_LABEL,
@@ -179,7 +181,7 @@ pub async fn feishu_login(app: tauri::AppHandle, server: String) -> Result<(), S
     .center()
     .focused(true)
     .always_on_top(true)
-    .on_navigation(|url| url.scheme() == "https");
+    .on_navigation(move |url| is_auth_navigation(url, &callback_server));
     if let Some(main_window) = app.get_webview_window("main") {
         auth_window_builder = auth_window_builder
             .parent(&main_window)
@@ -243,20 +245,31 @@ pub async fn feishu_login(app: tauri::AppHandle, server: String) -> Result<(), S
     }
 }
 
+fn is_auth_navigation(url: &url::Url, server: &url::Url) -> bool {
+    url.scheme() == "https"
+        || (url.scheme() == "http"
+            && url.origin() == server.origin()
+            && url.path() == "/api/v1/auth/feishu/callback"
+            && url.username().is_empty()
+            && url.password().is_none())
+}
+
 fn validate_server_url(input: &str) -> Result<String, String> {
     let value = input.trim();
-    let url = url::Url::parse(value).map_err(|_| "服务端地址无效".to_string())?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| "服务端地址缺少主机名".to_string())?;
-    let local = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
-    if url.scheme() != "https" && !(local && url.scheme() == "http") {
-        return Err(
-            "飞书登录要求 HTTPS 服务端（localhost/loopback 开发环境可使用 HTTP）".to_string(),
-        );
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("服务端地址不得包含用户凭证".to_string());
+    let value = if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("https://{value}")
+    };
+    let url = url::Url::parse(&value).map_err(|_| "服务端地址无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("服务端地址须为 HTTP/HTTPS 源地址，不得包含凭据、查询参数或片段".into());
     }
     Ok(value.trim_end_matches('/').to_string())
 }
@@ -374,12 +387,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_url_requires_https_except_loopback() {
+    fn http_auth_navigation_is_only_the_configured_callback() {
+        let server = url::Url::parse("http://vpn.example:8080/vpn").unwrap();
+        assert!(is_auth_navigation(
+            &url::Url::parse("http://vpn.example:8080/api/v1/auth/feishu/callback?state=x&code=y")
+                .unwrap(),
+            &server
+        ));
+        for bad in [
+            "http://evil.example:8080/api/v1/auth/feishu/callback",
+            "http://vpn.example:8080/vpn/api/v1/auth/feishu/callback",
+            "http://vpn.example:8080/other",
+            "http://u:p@vpn.example:8080/api/v1/auth/feishu/callback",
+        ] {
+            assert!(!is_auth_navigation(&url::Url::parse(bad).unwrap(), &server));
+        }
+    }
+    #[test]
+    fn server_url_allows_explicit_http_origins() {
         assert!(validate_server_url("https://vpn.example.com/").is_ok());
         assert!(validate_server_url("http://localhost:8080").is_ok());
         assert!(validate_server_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_server_url("http://[::1]:8080").is_ok());
-        assert!(validate_server_url("http://vpn.example.com").is_err());
+        assert!(validate_server_url("http://vpn.example.com").is_ok());
+        assert!(validate_server_url("https://vpn.example.com/path").is_ok());
+        assert!(validate_server_url("https://vpn.example.com?q=1").is_err());
         assert!(validate_server_url("https://user:pw@vpn.example.com").is_err());
     }
 

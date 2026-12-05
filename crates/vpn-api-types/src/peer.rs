@@ -54,7 +54,7 @@ pub struct ObfsTransport {
     pub mode: ObfsMode,
     /// 混淆 UDP 公网 endpoint。
     pub endpoint: String,
-    /// 32 字节 PSK 的标准 Base64；仅允许经 HTTPS 下发。
+    /// 32 字节 PSK 的标准 Base64；随用户选定的控制面协议下发；生产推荐 HTTPS。
     pub psk: Zeroizing<String>,
     /// 外层路径 MTU。
     pub path_mtu: u16,

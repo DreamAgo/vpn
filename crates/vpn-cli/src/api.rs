@@ -146,7 +146,9 @@ impl ApiClient {
                     return attempt.error("too many redirects");
                 }
                 if attempt.previous().first().is_some_and(|origin| {
-                    origin.scheme() == "https" && origin.origin() != attempt.url().origin()
+                    origin.origin() != attempt.url().origin()
+                        || !attempt.url().username().is_empty()
+                        || attempt.url().password().is_some()
                 }) {
                     return attempt.stop();
                 }
@@ -154,6 +156,11 @@ impl ApiClient {
             }))
             .user_agent(concat!("vpn-cli/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let base_url = normalize_base_url(base_url.into());
+        validate_control_origin(&base_url)?;
+        if base_url.starts_with("http://") {
+            tracing::warn!("HTTP 控制面明文传输账号、令牌和密钥，请仅在可信网络中使用");
+        }
         Ok(Self::with_http(base_url, http))
     }
 
@@ -169,10 +176,12 @@ impl ApiClient {
         }
     }
 
-    /// Gateway identity is sent only to the authenticated HTTPS control origin.
+    /// Gateway identity is sent only to the explicitly configured control origin.
     pub fn with_device_key(mut self, key: &str) -> CliResult<Self> {
         let secure = reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
-            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
         });
         if secure {
             if key.len() != 64
@@ -577,6 +586,22 @@ fn refresh_deadline(started: Instant, ttl_secs: i64) -> Instant {
 }
 
 /// 规整 base_url：去掉末尾的 `/`，避免拼接出 `//`。
+fn validate_control_origin(value: &str) -> CliResult<()> {
+    let url = reqwest::Url::parse(value).map_err(|_| CliError::Invalid("服务端地址无效".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CliError::Invalid(
+            "服务端地址须为 HTTP/HTTPS 源地址，不得包含凭据、查询参数或片段".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_base_url(mut url: String) -> String {
     while url.ends_with('/') {
         url.pop();
@@ -682,6 +707,29 @@ mod tests {
         let body = envelope_json::<()>(error_codes::TOKEN_EXPIRED, "token 过期", None);
         let err = parse_and_unwrap::<()>(&body).unwrap_err();
         assert!(err.is_token_expired());
+    }
+
+    #[test]
+    fn explicit_http_origin_and_identity_are_supported() {
+        let client = ApiClient::new("http://vpn.example:8080/")
+            .unwrap()
+            .with_device_key(&"a".repeat(64))
+            .unwrap();
+        assert!(client.device_key.is_some());
+        assert_eq!(
+            ApiClient::new("http://vpn.example:8080/prefix")
+                .unwrap()
+                .base_url,
+            "http://vpn.example:8080/prefix"
+        );
+        for bad in [
+            "ftp://vpn.example",
+            "http://user:pw@vpn.example",
+            "http://vpn.example?q=1",
+            "http://vpn.example#x",
+        ] {
+            assert!(ApiClient::new(bad).is_err());
+        }
     }
 
     #[test]

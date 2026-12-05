@@ -57,7 +57,6 @@ pub struct NetworkSettingsService {
     dns: Arc<RwLock<DnsNetworkSettings>>,
     local_route_bypass: Arc<RwLock<Vec<LocalRouteBypassRule>>>,
     psk_configured: bool,
-    https_enabled: bool,
     approval_enabled: bool,
     registration_blocked: Arc<AtomicBool>,
 }
@@ -68,7 +67,7 @@ impl NetworkSettingsService {
         peer_repo: SqlitePeerRepository,
         seed: &DataPlaneSettingsSeed,
         mtu_seed: &NetworkSettingsSeed,
-        https_enabled: bool,
+        _https_enabled: bool,
         approval_enabled: bool,
     ) -> Result<Self> {
         let psk_configured = seed
@@ -88,7 +87,7 @@ impl NetworkSettingsService {
                         parse_seed(seed, mtu)?
                     }
                 };
-                validate_prerequisites(&settings, https_enabled, psk_configured, approval_enabled)
+                validate_prerequisites(&settings, psk_configured, approval_enabled)
                     .map_err(AppError::Config)?;
                 let raw = serialize(&settings)?;
                 repo.set_if_absent(KEY_DATA_PLANE_SETTINGS, &raw).await?;
@@ -98,7 +97,7 @@ impl NetworkSettingsService {
             }
         };
         let settings = deserialize(&raw)?;
-        validate_prerequisites(&settings, https_enabled, psk_configured, approval_enabled)
+        validate_prerequisites(&settings, psk_configured, approval_enabled)
             .map_err(AppError::Config)?;
         validate_peer_ips(&peer_repo, &settings.vpn.vpn_subnet).await?;
         load_or_seed_server_routes(&repo, seed.server_routes.as_deref()).await?;
@@ -121,7 +120,6 @@ impl NetworkSettingsService {
             dns: Arc::new(RwLock::new(settings.dns.clone())),
             local_route_bypass: Arc::new(RwLock::new(rules)),
             psk_configured,
-            https_enabled,
             approval_enabled,
             registration_blocked: Arc::new(AtomicBool::new(false)),
         })
@@ -190,13 +188,8 @@ impl NetworkSettingsService {
     ) -> Result<Vec<String>> {
         desired.dns = desired.dns.normalized().map_err(AppError::Validation)?;
         desired.validate().map_err(AppError::Validation)?;
-        validate_prerequisites(
-            &desired,
-            self.https_enabled,
-            self.psk_configured,
-            self.approval_enabled,
-        )
-        .map_err(AppError::Validation)?;
+        validate_prerequisites(&desired, self.psk_configured, self.approval_enabled)
+            .map_err(AppError::Validation)?;
         // MTU 会立即下发给重连客户端；待重启的混淆参数尚未生效时，也必须满足当前
         // applied transport 的安全上限。
         let mut applied_with_new_mtu = self.applied.clone();
@@ -204,7 +197,6 @@ impl NetworkSettingsService {
         applied_with_new_mtu.dns = desired.dns.clone();
         validate_prerequisites(
             &applied_with_new_mtu,
-            self.https_enabled,
             self.psk_configured,
             self.approval_enabled,
         )
@@ -429,7 +421,6 @@ fn parse_u16(name: &str, raw: Option<&str>, default: u16) -> Result<u16> {
 }
 fn validate_prerequisites(
     settings: &DataPlaneSettings,
-    https_enabled: bool,
     psk_configured: bool,
     approval_enabled: bool,
 ) -> std::result::Result<(), String> {
@@ -456,9 +447,6 @@ fn validate_prerequisites(
         if address.ip() == std::net::IpAddr::V4(gateway) {
             return Err(format!("DNS 上游不能指回 VPN 网关自身：{upstream}"));
         }
-    }
-    if settings.obfs.enabled && !https_enabled {
-        return Err("启用 UDP 混淆时必须启用 HTTPS，禁止通过 HTTP 下发 PSK".into());
     }
     if settings.dns.mode != ClientDnsMode::Disabled && settings.vpn.wg_backend == "noop" {
         return Err("启用内置 DNS 时 wg_backend 不能为 noop".into());
@@ -566,6 +554,37 @@ mod tests {
             .execute(repo.pool()).await.unwrap();
         sqlx::query("INSERT INTO peers (id, user_id, device_name, wg_public_key, vpn_ip, status, created_at, updated_at) VALUES ('p', 'u', 'd', 'key', ?1, 'deleted', 1, 1)")
             .bind(vpn_ip).execute(repo.pool()).await.unwrap();
+    }
+    #[tokio::test]
+    async fn explicit_http_obfs_still_requires_a_valid_psk() {
+        let (repo, peers) = repos().await;
+        let mut input = seed();
+        input.obfs_enabled = Some("true".into());
+        assert!(NetworkSettingsService::load_or_seed(
+            repo.clone(),
+            peers.clone(),
+            &input,
+            &NetworkSettingsSeed::default(),
+            false,
+            false
+        )
+        .await
+        .is_err());
+        input.obfs_psk = Some(
+            base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+                .into(),
+        );
+        assert!(NetworkSettingsService::load_or_seed(
+            repo,
+            peers,
+            &input,
+            &NetworkSettingsSeed::default(),
+            false,
+            false
+        )
+        .await
+        .is_ok());
     }
     #[tokio::test]
     async fn migrates_v1_mtu_and_v2_db_ignores_later_bad_environment() {

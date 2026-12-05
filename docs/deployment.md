@@ -53,7 +53,7 @@ sudo VPN_HTTPS=true VPN_DOMAIN=vpn.example.com \
 
 - `VPN_HTTPS=true` 时使用 `rustls-acme` 自动向 Let's Encrypt 申请并续期证书，缓存于 `VPN_DATA_DIR`。
 - 需保证 80 端口可达（HTTP-01 校验）。
-- 开发环境可设 `VPN_HTTPS=false` 走明文 8080。
+- 可明确设置 `VPN_HTTPS=false` 使用 HTTP；支持混淆、飞书回调和更新镜像的 HTTP 地址，但密码、令牌和 PSK 将明文传输。仅在可信网络中使用。HTTP 部署无需证书，也不要求开启 80，可选择 8080/8443 等端口。生产默认示例继续推荐 HTTPS。
 
 ## 升级
 
@@ -149,13 +149,13 @@ VPN_CLUSTER_PROBE_BIND_ADDR=0.0.0.0:47359
 VPN_CLUSTER_PROBE_ENDPOINT=vpn.example.com:47359
 ```
 
-控制面使用已有 VPN 网段，继续开放原数据 UDP，再开放探测 UDP 47359。集群控制面的专用 WireGuard 互联接口须和服务端进程位于同一网络命名空间。集群模式要求控制面的 HTTP 监听在回环地址，通过 HTTPS 反向代理提供后台和客户端 API。启用内置网关的 UDP 混淆时，还须保留用于校验混淆配置的 `VPN_HTTPS=true` 和 `VPN_DOMAIN`。
+控制面使用已有 VPN 网段，继续开放原数据 UDP，再开放探测 UDP 47359。集群控制面的专用 WireGuard 互联接口须和服务端进程位于同一网络命名空间。集群模式要求控制面的 HTTP 监听在回环地址，通过反向代理提供后台和客户端 API，允许显式 HTTP 地址。启用内置网关混淆仍必须提供合法 `VPN_OBFS_PSK`；明确选择 HTTP 控制面时允许 `VPN_HTTPS=false`。
 
-只在独立的私有 HTTPS 管理入口转发网关同步路径 `/api/v1/cluster/agents/*/sync`。HTTPS 服务器证书按主机名校验，每台网关使用自己的令牌。需要双向 TLS 时，在私有反向代理上校验客户端证书。VPN 互联负责数据面和 ICMP 就绪探测。
+仅在受控的私有管理入口转发网关同步路径 `/api/v1/cluster/agents/*/sync`。HTTPS 服务器证书按主机名校验，每台网关使用自己的令牌。需要双向 TLS 时，在私有反向代理上校验客户端证书。VPN 互联负责数据面和 ICMP 就绪探测。
 
 使用 [控制面 Compose 示例](../docker/docker-compose.cluster-controller.yml) 时，将上述 JSON 保存为同级目录的 `controller-secrets/gateways.json`，将原有服务环境和新增变量写入 `controller.env`。确认生效的 WireGuard 后端为 `kernel`。若在现有实例上启用集群，挂载现有数据卷以保留账户、配置和密钥。
 
-控制面也可使用 `docker/docker-compose.cluster-controller.yml`。把网关目录保存为同级的 `controller-secrets/gateways.json`，在 `controller.env` 中沿用当前服务的网络和登录配置，设置 `VPN_CLUSTER_PROBE_BIND_ADDR`、`VPN_CLUSTER_PROBE_ENDPOINT` 和 `VPN_WG_BACKEND=kernel`。服务绑定地址须能被本机 HTTPS 代理访问。迁移现有实例时，把 compose 数据卷指向已有数据卷，保留数据库、密钥和已保存的网络设置，并确认后台实际生效的 WireGuard 后端为 kernel。
+控制面也可使用 `docker/docker-compose.cluster-controller.yml`。把网关目录保存为同级的 `controller-secrets/gateways.json`，在 `controller.env` 中沿用当前服务的网络和登录配置，设置 `VPN_CLUSTER_PROBE_BIND_ADDR`、`VPN_CLUSTER_PROBE_ENDPOINT` 和 `VPN_WG_BACKEND=kernel`。服务绑定地址须能被本机反向代理访问。迁移现有实例时，把 compose 数据卷指向已有数据卷，保留数据库、密钥和已保存的网络设置，并确认后台实际生效的 WireGuard 后端为 kernel。
 
 ### 3. 启动额外网关
 
@@ -194,3 +194,5 @@ docker compose -f docker-compose.gateway.yml logs -f
 同一个站点前缀只能分配给一台设备。启用集群前先清理完全重复的站点路由。重叠但长度不同的网段仍按最长前缀匹配。飞书审批到期沿用原有网络策略，收回审批授予的业务网段访问。控制面失联时，现有网关只能在短租约内继续转发。全局默认网关变更后，旧客户端需重新连接以获取新默认网关。
 
 退役网关前，若该网关为默认，先在管理后台改为另一台就绪的默认网关。停止退役网关的进程，并在控制面关闭其专用 WireGuard 互联接口，再从网关目录移除该条目并重启。恢复单机部署时，先停止全部额外网关并拆除控制面的专用互联接口，再取消 `VPN_CLUSTER_GATEWAYS_FILE` 并重启。服务端会清理集群转发规则和租约，沿用原数据库中的设备和 VPN IP。
+
+网关代理的 `VPN_GATEWAY_CONTROL_URL` 同样允许显式 HTTP 源地址；令牌将明文传输。其重定向仍被禁用，控制面仍绑定回环地址，飞书平台 API 与 GitHub 上游连接继续使用 HTTPS。
