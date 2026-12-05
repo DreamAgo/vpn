@@ -12,8 +12,8 @@
 //! 设计上把「信封解包」这一纯逻辑（[`unwrap_envelope`]）从 IO 中剥离，便于单测；
 //! 网络层用 `wiremock` 做端到端验证（见 tests/）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderValue;
@@ -88,6 +88,8 @@ pub struct ApiClient {
     refresh_lock: tokio::sync::Mutex<()>,
     device_key: Option<HeaderValue>,
     cluster_seen: AtomicBool,
+    /// 控制面时钟减本机时钟（秒），取自最近一次响应的 HTTP `Date`；见 [`clock_offset_from_date`]。
+    server_clock_offset: Arc<AtomicI64>,
 }
 
 /// Install the TLS crypto provider required by this client before any HTTP
@@ -173,6 +175,7 @@ impl ApiClient {
             refresh_lock: tokio::sync::Mutex::new(()),
             device_key: None,
             cluster_seen: AtomicBool::new(false),
+            server_clock_offset: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -356,6 +359,40 @@ impl ApiClient {
         Ok(resp.unwrap_or_default())
     }
 
+    /// 本机时钟相对控制面的偏差（秒，控制面减本机）。偏差很小时为 0。
+    ///
+    /// 混淆握手时间戳只允许 15 秒误差；Windows 默认约一周才自动对时，系统时间偏差
+    /// 超限时握手全部被丢弃。数据面用这个值校正时间戳，不依赖用户手动对时。
+    pub fn server_clock_offset_secs(&self) -> i64 {
+        self.server_clock_offset.load(Ordering::Relaxed)
+    }
+
+    /// 与本客户端共享、随每次控制面响应（心跳、网关上报等）更新的时钟偏差。
+    /// 隧道持有它，系统中途对时后无需重连即可跟上。
+    pub fn server_clock_offset(&self) -> Arc<AtomicI64> {
+        self.server_clock_offset.clone()
+    }
+
+    fn observe_server_clock(&self, response: &reqwest::Response) {
+        let Some(offset) = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|date| clock_offset_from_date(date, chrono::Utc::now().timestamp()))
+        else {
+            return;
+        };
+        let previous = self.server_clock_offset.swap(offset, Ordering::Relaxed);
+        if offset != previous && (offset != 0 || previous != 0) {
+            tracing::warn!(
+                stage = "clock_offset",
+                offset_secs = offset,
+                previous_secs = previous,
+                "本机系统时间与服务端不一致，数据通道握手将按服务端时间校正"
+            );
+        }
+    }
+
     pub fn cluster_seen(&self) -> bool {
         self.cluster_seen.load(Ordering::Relaxed)
     }
@@ -490,6 +527,7 @@ impl ApiClient {
         body: &B,
     ) -> CliResult<T> {
         let resp = self.http.post(self.url(path)).json(body).send().await?;
+        self.observe_server_clock(&resp);
         let text = resp.text().await?;
         parse_and_unwrap(&text)
     }
@@ -533,6 +571,7 @@ impl ApiClient {
             }
         }
         let resp = request.send().await?;
+        self.observe_server_clock(&resp);
         let status = resp.status();
         let legacy_spa = status.is_success()
             && resp
@@ -577,6 +616,27 @@ impl ApiClient {
     }
 }
 
+/// Offsets below this are left at 0: `Date` has one-second resolution and the
+/// response spends time in flight, so small differences are measurement noise and
+/// well within the obfuscation layer's 15-second tolerance.
+const MIN_CLOCK_CORRECTION_SECS: i64 = 3;
+/// A `Date` this far off is more likely a broken proxy than a skewed clock.
+const MAX_CLOCK_CORRECTION_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Server clock minus local clock in seconds, from an HTTP `Date` header.
+fn clock_offset_from_date(date: &str, local_now: i64) -> Option<i64> {
+    let server = chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp();
+    let offset = server - local_now;
+    if offset.abs() > MAX_CLOCK_CORRECTION_SECS {
+        return None;
+    }
+    Some(if offset.abs() < MIN_CLOCK_CORRECTION_SECS {
+        0
+    } else {
+        offset
+    })
+}
+
 // Start from request dispatch so network latency cannot extend token validity.
 fn refresh_deadline(started: Instant, ttl_secs: i64) -> Instant {
     let seconds = (ttl_secs.max(0) as u64).saturating_sub(60);
@@ -612,6 +672,22 @@ fn normalize_base_url(mut url: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_offset_comes_from_the_http_date_header() {
+        // Wed, 02 Dec 2026 11:51:16 GMT
+        let server = 1_796_212_276;
+        let date = "Wed, 02 Dec 2026 11:51:16 GMT";
+        assert_eq!(clock_offset_from_date(date, server), Some(0));
+        // Second-resolution noise is not corrected.
+        assert_eq!(clock_offset_from_date(date, server - 2), Some(0));
+        assert_eq!(clock_offset_from_date(date, server + 2), Some(0));
+        // Local clock 40s behind / 5 minutes ahead of the server.
+        assert_eq!(clock_offset_from_date(date, server - 40), Some(40));
+        assert_eq!(clock_offset_from_date(date, server + 300), Some(-300));
+        assert_eq!(clock_offset_from_date("not a date", server), None);
+        assert_eq!(clock_offset_from_date(date, server - 30 * 86_400), None);
+    }
 
     #[tokio::test]
     async fn cluster_detection_accepts_old_server_spa_fallback() {

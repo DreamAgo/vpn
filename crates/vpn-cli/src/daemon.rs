@@ -261,6 +261,9 @@ pub struct TunnelTransport {
     pub psk: Zeroizing<String>,
     /// 外层路径 MTU。
     pub path_mtu: u16,
+    /// 握手时间戳的时钟校正（秒，控制面减本机），由控制面响应持续更新，
+    /// 见 [`ApiClient::server_clock_offset`]。
+    pub clock_offset: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl std::fmt::Debug for TunnelTransport {
@@ -269,6 +272,10 @@ impl std::fmt::Debug for TunnelTransport {
             .debug_struct("TunnelTransport")
             .field("mode", &self.mode)
             .field("path_mtu", &self.path_mtu)
+            .field(
+                "clock_offset_secs",
+                &self.clock_offset.load(std::sync::atomic::Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -466,6 +473,8 @@ pub async fn connect_once_with_retry(
                 mode: transport.mode,
                 psk: transport.psk,
                 path_mtu: transport.path_mtu,
+                // Already measured on the connect response that delivered this transport.
+                clock_offset: api.server_clock_offset(),
             })
         })
         .transpose()?;
@@ -901,6 +910,7 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
     let mut cluster_retry = false;
     let mut connect_backoff =
         crate::reconnect::Backoff::new(crate::reconnect::BackoffPolicy::default());
+    let mut handshake_backoff = crate::reconnect::Backoff::new(HANDSHAKE_RETRY_POLICY);
     let mut retry_at = tokio::time::Instant::now();
     'control: loop {
         let msg = tokio::select! {
@@ -929,6 +939,46 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
                 }
                 let failed = reason.failed_gateway().is_some();
                 gateway_retry.apply_reconnect(&reason);
+                let delay = if reason.never_established() {
+                    handshake_retry_delay(&mut handshake_backoff, rand::random())
+                } else {
+                    handshake_backoff.reset();
+                    None
+                };
+                if let Some(delay) = delay {
+                    // Rebuilding at once would tear down routes and DNS every ~35s while the
+                    // gateway stays unreachable. Release the dead tunnel and wait instead.
+                    monitor = None;
+                    if let Err(error) = stop_daemon_tasks(
+                        &mut active_stop_requested,
+                        &mut active_shutdown,
+                        &mut active_supervisor,
+                    )
+                    .await
+                    {
+                        if error.is_cleanup_failure() {
+                            cleanup_failure = Some(error.safe_diagnostic());
+                        }
+                        state.set_error(error.to_string(), now_unix()).await;
+                        continue 'control;
+                    }
+                    tracing::warn!(
+                        stage = "handshake_retry",
+                        delay_secs = delay.as_secs(),
+                        attempt = handshake_backoff.attempt(),
+                        clock_offset_secs = api.server_clock_offset_secs(),
+                        "VPN 数据通道多次未能握手，稍后重试"
+                    );
+                    state
+                        .set_error(
+                            format!("VPN 数据通道未能完成握手，{} 秒后自动重试", delay.as_secs()),
+                            now_unix(),
+                        )
+                        .await;
+                    retry_at = tokio::time::Instant::now() + delay;
+                    cluster_retry = true;
+                    continue 'control;
+                }
                 (ControlMsg::Connect, failed)
             }
             other => (other, false),
@@ -1112,6 +1162,7 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
             ControlMsg::GatewayReconnect(..) => unreachable!(),
             ControlMsg::Disconnect => {
                 cluster_retry = false;
+                handshake_backoff.reset();
                 if let Some(task) = monitor.take() {
                     task.abort();
                 }
@@ -1162,12 +1213,48 @@ async fn stop_daemon_tasks(
     }
 }
 
+/// Delays between rebuilds of tunnels that never complete a handshake.
+const HANDSHAKE_RETRY_POLICY: crate::reconnect::BackoffPolicy = crate::reconnect::BackoffPolicy {
+    base: Duration::from_secs(5),
+    max: Duration::from_secs(300),
+    factor: 2,
+    jitter_pct: 20,
+};
+
+/// The first failure is retried at once so another gateway can take over quickly;
+/// consecutive failures wait 10s, 20s, … up to 5 minutes (with jitter).
+fn handshake_retry_delay(
+    backoff: &mut crate::reconnect::Backoff,
+    rand_unit: f64,
+) -> Option<Duration> {
+    let first = backoff.attempt() == 0;
+    let delay = backoff.advance(rand_unit);
+    (!first).then_some(delay)
+}
+
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unestablished_tunnels_back_off_after_one_immediate_retry() {
+        let mut backoff = crate::reconnect::Backoff::new(super::HANDSHAKE_RETRY_POLICY);
+        let mid = 0.5; // no jitter
+        assert_eq!(super::handshake_retry_delay(&mut backoff, mid), None);
+        let delays: Vec<u64> = (0..7)
+            .map(|_| {
+                super::handshake_retry_delay(&mut backoff, mid)
+                    .unwrap()
+                    .as_secs()
+            })
+            .collect();
+        assert_eq!(delays, [10, 20, 40, 80, 160, 300, 300]);
+        backoff.reset();
+        assert_eq!(super::handshake_retry_delay(&mut backoff, mid), None);
+    }
+
     #[tokio::test]
     async fn connection_changes_notify_but_traffic_and_repeated_states_do_not() {
         let state = super::SharedState::new();
