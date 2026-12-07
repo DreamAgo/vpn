@@ -15,13 +15,18 @@ use tower::ServiceExt;
 use vpn_server::{
     build_router,
     ratelimit::LoginAttempts,
-    repositories::{SqliteSessionRepository, SqliteUserRepository},
-    services::{Argon2Hasher, AuthService, JwtTokenIssuer, UserService},
+    repositories::{SqliteSessionRepository, SqliteUserGroupRepository, SqliteUserRepository},
+    services::{Argon2Hasher, AuthService, JwtTokenIssuer, UserGroupService, UserService},
     AppState,
 };
 
 /// 构造带 auth_service + user_service（内存 SQLite + 临时 RSA 密钥）的 Router。
 async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
+    let (app, tmp, _) = build_test_app_with_pool().await;
+    (app, tmp)
+}
+
+async fn build_test_app_with_pool() -> (axum::Router, tempfile::TempDir, sqlx::SqlitePool) {
     let url = format!(
         "sqlite:file:users_admin_test_{}?mode=memory&cache=shared",
         uuid::Uuid::new_v4()
@@ -35,7 +40,11 @@ async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
     sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
 
     let user_repo = SqliteUserRepository::new(pool.clone());
-    let session_repo = SqliteSessionRepository::new(pool);
+    let session_repo = SqliteSessionRepository::new(pool.clone());
+    let group_service = Arc::new(UserGroupService::new(
+        SqliteUserGroupRepository::new(pool.clone()),
+        user_repo.clone(),
+    ));
     let hasher: Arc<dyn vpn_core::service::PasswordHasher> = Arc::new(Argon2Hasher::new());
     let tmp = tempfile::tempdir().unwrap();
     let issuer = JwtTokenIssuer::load_or_generate(tmp.path()).unwrap();
@@ -51,8 +60,9 @@ async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
 
     let state = AppState::new()
         .with_auth_service(auth_service)
-        .with_user_service(user_service);
-    (build_router(state), tmp)
+        .with_user_service(user_service)
+        .with_user_group_service(group_service);
+    (build_router(state), tmp, pool)
 }
 
 async fn req(
@@ -262,4 +272,86 @@ async fn grant_expiry_route_requires_admin_and_rejects_missing_grants() {
     );
     let (status, body) = req(&app, "PATCH", &url, Some(input), Some(&admin)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn users_see_their_own_group_expiry() {
+    let (app, _tmp, pool) = build_test_app_with_pool().await;
+    let (_, setup) = req(
+        &app,
+        "POST",
+        "/api/v1/auth/first-time-setup",
+        Some(json!({ "username": "admin", "email": "admin@example.com", "password": "secret123" })),
+        None,
+    )
+    .await;
+    let admin = setup["data"]["access_token"].as_str().unwrap().to_string();
+    let mut group_ids = Vec::new();
+    for name in ["approved", "manual"] {
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/api/v1/admin/groups",
+            Some(json!({ "name": name, "routes": [] })),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        group_ids.push(body["data"]["id"].as_str().unwrap().to_string());
+    }
+    let (_, created) = req(
+        &app,
+        "POST",
+        "/api/v1/admin/users",
+        Some(json!({"username":"bob","email":"bob@example.com"})),
+        Some(&admin),
+    )
+    .await;
+    let bob = created["data"]["user"]["id"].as_str().unwrap().to_string();
+    let password = created["data"]["initial_password"].as_str().unwrap();
+    let (status, _) = req(
+        &app,
+        "PUT",
+        &format!("/api/v1/admin/users/{bob}/groups"),
+        Some(json!({ "group_ids": [group_ids[1]] })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query(
+        r#"INSERT INTO access_grants(id,approval_instance_code,user_id,group_id,expires_at,reason,created_at,updated_at)
+           VALUES('a1','i1',?1,?2,1900000000000,'',0,0)"#,
+    )
+    .bind(&bob)
+    .bind(&group_ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, login) = req(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        Some(json!({"username":"bob","password":password})),
+        None,
+    )
+    .await;
+    let access = login["data"]["access_token"].as_str().unwrap();
+
+    assert_eq!(
+        req(&app, "GET", "/api/v1/auth/me/groups", None, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = req(&app, "GET", "/api/v1/auth/me/groups", None, Some(access)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"],
+        json!([
+            {"group_id": group_ids[0], "group_name": "approved", "expires_at": 1_900_000_000_000_i64},
+            {"group_id": group_ids[1], "group_name": "manual", "expires_at": null},
+        ])
+    );
+    let (_, admin_view) = req(&app, "GET", "/api/v1/auth/me/groups", None, Some(&admin)).await;
+    assert_eq!(admin_view["data"], json!([]));
 }

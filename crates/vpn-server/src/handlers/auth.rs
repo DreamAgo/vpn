@@ -5,6 +5,7 @@
 //! - POST /api/v1/auth/refresh
 //! - POST /api/v1/auth/logout
 //! - POST /api/v1/auth/change-password
+//! - GET  /api/v1/auth/me/groups
 //! - POST /api/v1/auth/first-time-setup
 
 use axum::{
@@ -21,6 +22,7 @@ use vpn_api_types::{
         FirstTimeSetupResponse, LoginRequest, LoginResponse, LogoutRequest, RefreshRequest,
         RefreshResponse, SetupStatusResponse,
     },
+    group::MyAccessGroupDto,
     ApiResponse,
 };
 use vpn_core::service::PasswordHasher;
@@ -338,6 +340,17 @@ pub async fn change_password(
     svc.change_password(&current.user_id, &body.old_password, &body.new_password)
         .await?;
     Ok(success(&state, ()))
+}
+
+/// 当前登录用户的权限组与到期时间,供客户端展示。
+#[tracing::instrument(skip(state, current))]
+pub async fn my_groups(
+    State(state): State<AppState>,
+    current: CurrentUser,
+) -> Result<Json<ApiResponse<Vec<MyAccessGroupDto>>>, ApiError> {
+    let svc = state.user_group_service()?;
+    let groups = svc.access_groups_for_user(&current.user_id).await?;
+    Ok(success(&state, groups))
 }
 
 // 让 dead_code lint 不抱怨：trait import 仅用于类型推导

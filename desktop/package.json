@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --experimental-strip-types --test tests/traffic.test.mjs",
+    "test": "node --experimental-strip-types --test tests/traffic.test.mjs tests/access-groups.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
