@@ -378,6 +378,7 @@ impl VpnManager {
             tx.clone(),
             Some(self.shared.clone()),
             Some(routes_rx),
+            api.server_clock(),
         )
         .await
         {

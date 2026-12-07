@@ -37,6 +37,9 @@ fn command(op: &str, input: &str) -> Result<Value> {
             let config =
                 serde_json::from_value(v["config"].clone()).map_err(|_| "Invalid server config")?;
             let engine = Engine::new(v["private"].as_str().ok_or("Missing private key")?, &config)?;
+            if let Some(sample) = v.get("clock").filter(|value| value.is_object()) {
+                observe_clock(&engine, sample);
+            }
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             engines
                 .lock()
@@ -51,6 +54,13 @@ fn command(op: &str, input: &str) -> Result<Value> {
                 .remove(&v["id"].as_i64().ok_or("Missing handle")?);
             Ok(json!({}))
         }
+        "clock" => {
+            let map = engines.lock().map_err(|_| "Engine lock poisoned")?;
+            let engine = map
+                .get(&v["id"].as_i64().ok_or("Missing handle")?)
+                .ok_or("Closed engine")?;
+            Ok(json!({"offset_ms": observe_clock(engine, &v)}))
+        }
         "stats" => {
             let map = engines.lock().map_err(|_| "Engine lock poisoned")?;
             let engine = map
@@ -60,6 +70,11 @@ fn command(op: &str, input: &str) -> Result<Value> {
         }
         _ => Err("Unknown JNI command".into()),
     }
+}
+/// 输入 `{"date_ms","sent_ms","received_ms"}`；字段缺失或样本异常时保持原偏差。
+fn observe_clock(engine: &Engine, sample: &Value) -> Option<i64> {
+    let field = |name: &str| sample.get(name).and_then(Value::as_i64);
+    Some(engine.observe_server_clock(field("date_ms")?, field("sent_ms")?, field("received_ms")?))
 }
 #[no_mangle]
 pub extern "system" fn Java_com_biubiu_vpn_Native_call(
@@ -140,5 +155,29 @@ mod tests {
         assert!(command("stats", &first.to_string()).is_err());
         assert!(command("stats", &second.to_string()).is_ok());
         command("destroy", &second.to_string()).unwrap();
+    }
+    #[test]
+    fn clock_samples_update_the_engine_offset() {
+        let keys = command("keys", "{}").unwrap();
+        let config = json!({"vpn_ip":"10.8.0.2","vpn_subnet":"10.8.0.0/24","server_public_key":keys["public"],"server_endpoint":"vpn.example.com:51820"});
+        let now = 1_800_000_000_000i64;
+        let input = json!({"private":keys["private"],"config":config,
+            "clock":{"date_ms":now + 60_000,"sent_ms":now,"received_ms":now + 100}});
+        let created = command("create", &input.to_string()).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let unchanged = command("clock", &json!({"id":id}).to_string()).unwrap();
+        assert_eq!(unchanged["offset_ms"], json!(null));
+        let synced = json!({"id":id,"date_ms":now,"sent_ms":now,"received_ms":now + 100});
+        assert_eq!(
+            command("clock", &synced.to_string()).unwrap()["offset_ms"],
+            json!(0)
+        );
+        let ahead = json!({"id":id,"date_ms":now + 60_000,"sent_ms":now,"received_ms":now + 100});
+        assert_eq!(
+            command("clock", &ahead.to_string()).unwrap()["offset_ms"],
+            json!(60_450)
+        );
+        command("destroy", &created.to_string()).unwrap();
+        assert!(command("clock", &synced.to_string()).is_err());
     }
 }

@@ -197,6 +197,7 @@ class TunnelService : VpnService() {
         udp.soTimeout = 1
         setUnderlyingNetworks(arrayOf(network))
         val handle = Native.request("create", JSONObject().put("config", config).put("private", client.saved().getString("private"))).getLong("id")
+        var clockOffsetMs = applyServerClock(client, handle, 0L)
         val heartbeat = Executors.newSingleThreadExecutor()
         val heartbeatBusy = AtomicBoolean(false)
         val sampler = connection.gateway?.let { Executors.newSingleThreadExecutor() }
@@ -364,6 +365,7 @@ class TunnelService : VpnService() {
                             var current = currentGateway.get()
                             if (heartbeatDue) {
                                 update.set(client.heartbeat())
+                                clockOffsetMs = applyServerClock(client, handle, clockOffsetMs)
                                 if (current != null) current = refreshGateway(current)
                             }
                             val proposal = if (qualityMoveDue) qualityProposal.getAndSet(null) else null
@@ -420,6 +422,20 @@ class TunnelService : VpnService() {
         for (i in 0 until routes.length()) { val route = routes.getString(i).split('/'); builder.addRoute(route[0], route[1].toInt()) }
         if (!plan.isNull("dns")) builder.addDnsServer(plan.getString("dns"))
         return builder.establish() ?: throw java.io.IOException("VPN 授权已撤销")
+    }
+
+    /** 把最近的控制面时钟样本交给引擎；偏差明显变化时记诊断日志。引擎已关闭等失败不影响隧道。 */
+    private fun applyServerClock(client: Api, handle: Long, previous: Long): Long {
+        val sample = client.clockSample ?: return previous
+        val offset = try {
+            Native.request("clock", JSONObject(sample.toString()).put("id", handle)).optLong("offset_ms", previous)
+        } catch (_: Exception) { return previous }
+        if (offset != 0L && kotlin.math.abs(offset - previous) >= 2000) {
+            Diagnostics.event("本机时钟与服务器相差约 ${offset / 1000} 秒，已按服务器时间校正；建议开启自动设置时间")
+        } else if (offset == 0L && previous != 0L) {
+            Diagnostics.event("本机时钟已与服务器一致")
+        }
+        return offset
     }
     private fun send(handle: Long, kind: Int, packet: ByteArray, udp: DatagramSocket) {
         val result = ByteBuffer.wrap(Native.process(handle, kind, packet))

@@ -21,6 +21,9 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
     @Volatile var network: Network? = null
     @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var cancelled = false
+    /** 最近一次控制面响应的时钟样本（Date 头与本机收发时间），供数据面校正混淆握手时间戳。 */
+    @Volatile var clockSample: JSONObject? = null
+        private set
     private var session = vault.read()
     private val commitLock = Any()
     fun cancel() { synchronized(commitLock) { cancelled = true }; connection?.disconnect() }
@@ -194,8 +197,13 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
                     session.optString("deviceKey").takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("X-Vpn-Device-Key", it) }
                 }
             }
+            val sentMs = System.currentTimeMillis()
             if (method != "GET") conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
+            val receivedMs = System.currentTimeMillis()
+            conn.date.takeIf { it > 0 }?.let { dateMs ->
+                clockSample = JSONObject().put("date_ms", dateMs).put("sent_ms", sentMs).put("received_ms", receivedMs)
+            }
             val legacySpa = status in 200..299 && conn.contentType?.substringBefore(';')?.trim().equals("text/html", ignoreCase = true)
             if (path == "/cluster/candidates" && (status == 404 || legacySpa)) throw GatewayListMissing()
             if (path == ACCESS_GROUPS && (status == 404 || legacySpa)) throw AccessGroupsUnsupported()

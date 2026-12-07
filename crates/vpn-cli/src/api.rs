@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderValue;
 use serde::de::DeserializeOwned;
@@ -31,6 +31,7 @@ use vpn_api_types::{
     },
     ApiResponse,
 };
+use vpn_obfs::ClockOffset;
 
 use crate::cluster::{Candidates, GatewayChoice, GatewayQuality, Selection};
 use crate::error::{CliError, CliResult};
@@ -89,6 +90,14 @@ pub struct ApiClient {
     refresh_lock: tokio::sync::Mutex<()>,
     device_key: Option<HeaderValue>,
     cluster_seen: AtomicBool,
+    clock: ClockOffset,
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Install the TLS crypto provider required by this client before any HTTP
@@ -174,6 +183,7 @@ impl ApiClient {
             refresh_lock: tokio::sync::Mutex::new(()),
             device_key: None,
             cluster_seen: AtomicBool::new(false),
+            clock: ClockOffset::new(),
         }
     }
 
@@ -503,6 +513,37 @@ impl ApiClient {
         Ok(())
     }
 
+    /// 按控制面响应 `Date` 头估算的服务端时钟偏差，供混淆握手使用。
+    ///
+    /// 每次控制面请求（含 30 秒一次的心跳）都会刷新该值，已建立的隧道在下次握手时生效。
+    pub fn server_clock(&self) -> ClockOffset {
+        self.clock.clone()
+    }
+
+    fn observe_server_clock(&self, sent_ms: i64, headers: &reqwest::header::HeaderMap) {
+        let Some(date_ms) = headers
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
+            .map(|value| value.timestamp_millis())
+        else {
+            return;
+        };
+        let previous = self.clock.get_ms();
+        let Some(offset) = self.clock.observe(date_ms, sent_ms, unix_ms()) else {
+            return;
+        };
+        if offset != 0 && (offset - previous).abs() >= 2_000 {
+            tracing::warn!(
+                clock_offset_secs = offset / 1000,
+                "本机时钟与服务端相差约 {} 秒，已按服务端时间校正混淆握手；建议开启系统自动校时",
+                offset / 1000
+            );
+        } else if offset == 0 && previous != 0 {
+            tracing::info!("本机时钟已与服务端一致，取消时钟校正");
+        }
+    }
+
     fn require_access(&self) -> CliResult<String> {
         self.tokens
             .lock()
@@ -518,7 +559,9 @@ impl ApiClient {
         path: &str,
         body: &B,
     ) -> CliResult<T> {
+        let sent_ms = unix_ms();
         let resp = self.http.post(self.url(path)).json(body).send().await?;
+        self.observe_server_clock(sent_ms, resp.headers());
         let text = resp.text().await?;
         parse_and_unwrap(&text)
     }
@@ -561,7 +604,9 @@ impl ApiClient {
                     .timeout(Duration::from_secs(10));
             }
         }
+        let sent_ms = unix_ms();
         let resp = request.send().await?;
+        self.observe_server_clock(sent_ms, resp.headers());
         let status = resp.status();
         let legacy_spa = status.is_success()
             && resp
