@@ -603,3 +603,59 @@ async fn my_groups_is_none_on_servers_without_the_endpoint() {
     let client = logged_in_client(&server).await;
     assert_eq!(client.my_groups().await.unwrap(), None);
 }
+
+fn http_date(offset_secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(offset_secs))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+#[tokio::test]
+async fn control_plane_responses_track_the_server_clock_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Date", http_date(180).as_str())
+                .set_body_json(ok_envelope(LoginResponse {
+                    access_token: "atk".into(),
+                    refresh_token: "rtk".into(),
+                    access_expires_in: 900,
+                    must_change_password: false,
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/peers/heartbeat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Date", http_date(0).as_str())
+                .set_body_json(serde_json::json!({
+                    "code": 0, "message": "ok", "data": null, "request_id": "req", "timestamp": 1
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(server.uri()).unwrap();
+    let clock = client.server_clock();
+    assert_eq!(clock.get_ms(), 0);
+
+    client.login("alice", "pw").await.unwrap();
+    let offset = clock.get_ms();
+    assert!((178_000..=182_000).contains(&offset), "{offset}");
+
+    // 本机时钟恢复正常（服务端 Date 与本机一致）后取消校正。
+    client
+        .heartbeat(&vpn_api_types::peer::PeerHeartbeatRequest {
+            endpoint: None,
+            wg_public_key: None,
+            rtt_ms: None,
+            loss_pct: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(clock.get_ms(), 0);
+}

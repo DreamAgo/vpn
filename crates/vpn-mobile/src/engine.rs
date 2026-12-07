@@ -7,13 +7,14 @@ use boringtun::{
 use rand::rngs::OsRng;
 use serde::Serialize;
 use vpn_api_types::peer::{ObfsMode, PeerRegisterResponse};
-use vpn_obfs::{Codec, Direction, Mode, ReplayCache};
+use vpn_obfs::{ClockOffset, Codec, Direction, Mode, ReplayCache};
 
 pub struct Engine {
     tunnel: Tunn,
     tx: Option<Codec>,
     rx: Option<Codec>,
     replay: ReplayCache,
+    clock: ClockOffset,
     mtu: usize,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +47,7 @@ impl Engine {
             1,
             None,
         );
+        let clock = ClockOffset::new();
         let (tx, rx) = if let Some(t) = &config.transport {
             let mode = match t.mode {
                 ObfsMode::LowOverheadV1 => Mode::LowOverheadV1,
@@ -54,6 +56,7 @@ impl Engine {
             let psk = zeroize::Zeroizing::new(policy::key(&t.psk)?);
             let make = |direction| {
                 Codec::new(psk.as_ref(), mode, direction, usize::from(t.path_mtu - 28))
+                    .map(|codec| codec.with_clock(clock.clone()))
                     .map_err(|e| e.to_string())
             };
             (
@@ -68,8 +71,16 @@ impl Engine {
             tx,
             rx,
             replay: ReplayCache::new(),
+            clock,
             mtu: usize::from(plan.mtu),
         })
+    }
+
+    /// 用一次控制面往返（响应 Date 头与本机收发时间，Unix 毫秒）更新服务端时钟偏差，
+    /// 使混淆握手在本机时钟不准时仍被服务端接受。返回当前偏差。
+    pub fn observe_server_clock(&self, date_ms: i64, sent_ms: i64, received_ms: i64) -> i64 {
+        self.clock.observe(date_ms, sent_ms, received_ms);
+        self.clock.get_ms()
     }
     /// kind: 0 = plaintext IP, 1 = incoming UDP, 2 = timer, 3 = start handshake.
     /// Returned owned packets must be delivered in order; malformed UDP is dropped.

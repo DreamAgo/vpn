@@ -4,6 +4,8 @@
 //! WireGuard 提供。协议不兼容 swgp-go，且不包含 session id 或外层序号。
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
@@ -26,6 +28,69 @@ const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const BLOCK_LEN: usize = 16;
 const MAX_REPLAY_ENTRIES: usize = 65_536;
+/// 偏差小于该值时视为时钟一致，不做校正（Date 头只有秒级精度）。
+const CLOCK_OFFSET_MIN_MS: i64 = 2_000;
+/// 往返超过该值的样本误差过大，丢弃。
+const CLOCK_SAMPLE_MAX_RTT_MS: i64 = 10_000;
+
+/// 客户端相对服务端的时钟偏差（服务端时间 − 本机时间，毫秒）。
+///
+/// 握手时间戳按“本机时间 + 偏差”生成和校验，使本机时钟不准的客户端仍落在服务端
+/// [`CLOCK_SKEW`] 窗口内。克隆共享同一个值，控制面每次收到响应都可以更新它，
+/// 已建立的隧道在下次握手时即生效。服务端不设置偏差，始终以自身时钟为准。
+#[derive(Debug, Clone, Default)]
+pub struct ClockOffset(Arc<AtomicI64>);
+
+impl ClockOffset {
+    /// 创建零偏差。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前偏差（毫秒）。
+    pub fn get_ms(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// 直接设置偏差（毫秒）。
+    pub fn set_ms(&self, offset_ms: i64) {
+        self.0.store(offset_ms, Ordering::Relaxed);
+    }
+
+    /// 用一次 HTTP 往返估算并更新偏差。
+    ///
+    /// `server_date_ms` 为响应 `Date` 头（秒级精度，取该秒中点），`sent_ms`/`received_ms`
+    /// 为本机发出请求和收到响应的 Unix 毫秒。往返异常的样本被忽略并返回 `None`；
+    /// 偏差小于 2 秒时记为 0。返回更新后的偏差。
+    pub fn observe(&self, server_date_ms: i64, sent_ms: i64, received_ms: i64) -> Option<i64> {
+        let rtt = received_ms.checked_sub(sent_ms)?;
+        if !(0..=CLOCK_SAMPLE_MAX_RTT_MS).contains(&rtt) || server_date_ms <= 0 {
+            return None;
+        }
+        let midpoint = sent_ms + rtt / 2;
+        let estimate = server_date_ms.checked_add(500)?.checked_sub(midpoint)?;
+        let offset = if estimate.abs() < CLOCK_OFFSET_MIN_MS {
+            0
+        } else {
+            estimate
+        };
+        self.set_ms(offset);
+        Some(offset)
+    }
+
+    fn now_secs(&self) -> Result<u64, ObfsError> {
+        let local = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ObfsError::ClockSkew)?
+            .as_millis();
+        let local = i64::try_from(local).map_err(|_| ObfsError::ClockSkew)?;
+        let corrected = local
+            .checked_add(self.get_ms())
+            .filter(|value| *value >= 0)
+            .ok_or(ObfsError::ClockSkew)?;
+        Ok((corrected / 1000) as u64)
+    }
+}
 
 /// 混淆线协议模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +181,7 @@ pub struct Codec {
     mode: Mode,
     keys: DerivedKeys,
     max_datagram: usize,
+    clock: ClockOffset,
 }
 
 impl std::fmt::Debug for Codec {
@@ -161,7 +227,14 @@ impl Codec {
             mode,
             keys: DerivedKeys { aes, aead },
             max_datagram,
+            clock: ClockOffset::new(),
         })
+    }
+
+    /// 使用共享的时钟偏差生成和校验握手时间戳（客户端用）。
+    pub fn with_clock(mut self, clock: ClockOffset) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// 编码一个已由 boringtun 生成的 WireGuard UDP 数据报。
@@ -212,7 +285,7 @@ impl Codec {
         let old_len = plaintext.len();
         plaintext.resize(old_len + padding_len, 0);
         OsRng.fill_bytes(&mut plaintext[old_len..]);
-        plaintext.extend_from_slice(&unix_seconds()?.to_be_bytes());
+        plaintext.extend_from_slice(&self.clock.now_secs()?.to_be_bytes());
         plaintext.extend_from_slice(&(packet.len() as u16).to_be_bytes());
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
@@ -276,7 +349,7 @@ impl Codec {
                 .try_into()
                 .map_err(|_| ObfsError::InvalidLength)?,
         );
-        check_timestamp(timestamp)?;
+        check_timestamp_at(timestamp, self.clock.now_secs()?)?;
         let original_len = u16::from_be_bytes(
             plaintext[metadata + 8..]
                 .try_into()
@@ -307,7 +380,7 @@ impl Codec {
         let packet_offset = if packet_type == 4 {
             2
         } else {
-            plaintext[2..10].copy_from_slice(&unix_seconds()?.to_be_bytes());
+            plaintext[2..10].copy_from_slice(&self.clock.now_secs()?.to_be_bytes());
             10
         };
         plaintext[packet_offset..packet_offset + packet.len()].copy_from_slice(packet);
@@ -364,7 +437,7 @@ impl Codec {
                 .try_into()
                 .map_err(|_| ObfsError::InvalidLength)?,
         );
-        check_timestamp(timestamp)?;
+        check_timestamp_at(timestamp, self.clock.now_secs()?)?;
         let packet = &plaintext[10..10 + original_len];
         let packet_type = validate_wireguard(packet, self.max_datagram)?;
         if packet_type == 4 {
@@ -402,17 +475,6 @@ fn validate_header(packet: &[u8]) -> Result<u8, ObfsError> {
         return Err(ObfsError::InvalidWireGuard);
     }
     Ok(packet[0])
-}
-
-fn unix_seconds() -> Result<u64, ObfsError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .map_err(|_| ObfsError::ClockSkew)
-}
-
-fn check_timestamp(timestamp: u64) -> Result<(), ObfsError> {
-    check_timestamp_at(timestamp, unix_seconds()?)
 }
 
 fn check_timestamp_at(timestamp: u64, now: u64) -> Result<(), ObfsError> {
@@ -612,5 +674,82 @@ mod tests {
             paranoid.decode(&encoded, &mut ReplayCache::new()).unwrap(),
             paranoid_packet
         );
+    }
+
+    fn unix_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    #[test]
+    fn clock_offset_lets_a_skewed_client_handshake() {
+        for mode in [Mode::LowOverheadV1, Mode::ParanoidV1] {
+            let server_clock = ClockOffset::new();
+            server_clock.set_ms(90_000);
+            let server_rx = Codec::new(&[3u8; 32], mode, Direction::ClientToServer, 1458)
+                .unwrap()
+                .with_clock(server_clock.clone());
+            let server_tx = Codec::new(&[3u8; 32], mode, Direction::ServerToClient, 1458)
+                .unwrap()
+                .with_clock(server_clock);
+            let client_clock = ClockOffset::new();
+            let client_tx = Codec::new(&[3u8; 32], mode, Direction::ClientToServer, 1458)
+                .unwrap()
+                .with_clock(client_clock.clone());
+            let client_rx = Codec::new(&[3u8; 32], mode, Direction::ServerToClient, 1458)
+                .unwrap()
+                .with_clock(client_clock.clone());
+            let init = packet(1);
+            let response = packet(2);
+
+            assert_eq!(
+                server_rx.decode(&client_tx.encode(&init).unwrap(), &mut ReplayCache::new()),
+                Err(ObfsError::ClockSkew)
+            );
+            assert_eq!(
+                client_rx.decode(
+                    &server_tx.encode(&response).unwrap(),
+                    &mut ReplayCache::new()
+                ),
+                Err(ObfsError::ClockSkew)
+            );
+
+            // 控制面响应的 Date 头（秒级截断）反映服务端时间，往返 200ms。
+            let sent = unix_ms();
+            let date = (sent + 100 + 90_000) / 1000 * 1000;
+            let offset = client_clock.observe(date, sent, sent + 200).unwrap();
+            assert!((88_000..=92_000).contains(&offset), "{offset}");
+
+            assert_eq!(
+                server_rx
+                    .decode(&client_tx.encode(&init).unwrap(), &mut ReplayCache::new())
+                    .unwrap(),
+                init
+            );
+            assert_eq!(
+                client_rx
+                    .decode(
+                        &server_tx.encode(&response).unwrap(),
+                        &mut ReplayCache::new()
+                    )
+                    .unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn clock_offset_ignores_noise_and_bad_samples() {
+        let clock = ClockOffset::new();
+        let now = 1_800_000_000_000;
+        assert_eq!(clock.observe(now - 500, now, now + 40), Some(0));
+        assert_eq!(clock.observe(now + 30_000, now, now + 40), Some(30_480));
+        assert_eq!(clock.observe(now - 60_000, now, now - 1), None);
+        assert_eq!(clock.observe(now - 60_000, now, now + 10_001), None);
+        assert_eq!(clock.observe(0, now, now + 40), None);
+        assert_eq!(clock.get_ms(), 30_480);
+        assert_eq!(clock.observe(now - 120_000, now, now + 40), Some(-119_520));
     }
 }
