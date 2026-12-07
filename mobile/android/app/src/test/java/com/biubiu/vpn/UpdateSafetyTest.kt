@@ -5,6 +5,19 @@ import org.junit.Test
 import java.nio.file.Files
 
 class UpdateSafetyTest {
+    @Test fun httpUpdateStaysOnExactSelectedOrigin() {
+        val name = "vpn-android-universal-0.1.54.apk"
+        val item = org.json.JSONObject().put("name", name).put("size", 100).put("digest", "sha256:" + "a".repeat(64))
+        val manifest = org.json.JSONObject().put("version", "0.1.54").put("downloads", org.json.JSONArray().put(item))
+        val path = "/updates/releases/12345678-1234-1234-1234-123456789012/$name"
+        item.put("url", "http://vpn.example$path")
+        assertNotNull(ClientUpdates.parse("http://vpn.example:80", manifest, "0.1.53"))
+        for (origin in listOf("https://vpn.example", "http://vpn.example:81", "http://evil.example")) {
+            item.put("url", origin + path)
+            try { ClientUpdates.parse("http://vpn.example", manifest, "0.1.53"); fail(origin) } catch (_: IllegalArgumentException) {}
+        }
+    }
+
     @Test fun oldDownloadCleanupCannotRemoveNewDownloadOrInstallerFile() {
         val directory = Files.createTempDirectory("update-safety").toFile()
         try {

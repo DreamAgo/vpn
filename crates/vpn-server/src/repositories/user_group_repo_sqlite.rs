@@ -235,6 +235,31 @@ impl SqliteUserGroupRepository {
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
+    /// 某用户的权限组及期限:人工成员关系 expires_at 为 None(长期有效,优先于审批授权);
+    /// 其余审批授权同组取最晚期限(含已到期)。按组名排序。
+    pub async fn access_groups_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<(String, String, Option<i64>)>> {
+        sqlx::query_as(
+            r#"SELECT g.id, g.name, NULL AS expires_at
+                 FROM user_group_members m JOIN user_groups g ON g.id = m.group_id
+                WHERE m.user_id = ?1
+               UNION ALL
+               SELECT g.id, g.name, MAX(a.expires_at)
+                 FROM access_grants a JOIN user_groups g ON g.id = a.group_id
+                WHERE a.user_id = ?1
+                  AND NOT EXISTS (SELECT 1 FROM user_group_members m
+                                   WHERE m.user_id = a.user_id AND m.group_id = a.group_id)
+                GROUP BY g.id, g.name
+               ORDER BY 2, 1"#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Database(Box::new(e)))
+    }
+
     /// 删除某用户的全部组成员关联（用户被删除时调用，避免悬挂行导致 member_count 虚高）。
     /// 返回删除行数。
     pub async fn remove_user(&self, user_id: &str) -> Result<u64> {
@@ -351,6 +376,49 @@ mod tests {
         assert_eq!(repo.delete("g1").await.unwrap(), 1);
         // 组关联随组一并删除 → 不再解析到任何组路由
         assert_eq!(repo.routes_for_user("u1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn access_groups_list_manual_as_permanent_and_latest_grant_expiry() {
+        let pool = setup_pool().await;
+        let repo = SqliteUserGroupRepository::new(pool.clone());
+        repo.insert("g1", "b-manual", "").await.unwrap();
+        repo.insert("g2", "a-approved", "").await.unwrap();
+        repo.insert("g3", "c-both", "").await.unwrap();
+        add_user(&pool, "u1", Some("g1")).await;
+        add_user(&pool, "u2", Some("g2")).await;
+        repo.set_groups("u1", &["g1".to_string(), "g3".to_string()])
+            .await
+            .unwrap();
+        for (id, user, group, expires_at) in [
+            ("a1", "u1", "g2", 100_i64),
+            ("a2", "u1", "g2", 300),
+            ("a3", "u1", "g3", 200),
+            ("a4", "u2", "g1", 400),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO access_grants(id,approval_instance_code,user_id,group_id,expires_at,reason,created_at,updated_at)
+                   VALUES (?1, ?1, ?2, ?3, ?4, '', 0, 0)"#,
+            )
+            .bind(id)
+            .bind(user)
+            .bind(group)
+            .bind(expires_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            repo.access_groups_for_user("u1").await.unwrap(),
+            vec![
+                ("g2".to_string(), "a-approved".to_string(), Some(300)),
+                ("g1".to_string(), "b-manual".to_string(), None),
+                ("g3".to_string(), "c-both".to_string(), None),
+            ]
+        );
+        add_user(&pool, "u3", None).await;
+        assert!(repo.access_groups_for_user("u3").await.unwrap().is_empty());
     }
 
     #[tokio::test]

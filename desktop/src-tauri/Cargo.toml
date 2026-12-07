@@ -1,6 +1,6 @@
 [package]
 name = "vpn-desktop"
-version = "0.1.53"
+version = "0.1.54"
 description = "VPN Client — Tauri 2 menu-bar desktop GUI for vpn-cli"
 authors = ["Shangguanjunjie"]
 edition = "2021"
@@ -41,6 +41,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri-plugin-updater = "2"
+reqwest = { version = "0.13", default-features = false }
 tauri-plugin-process = "2"
 tauri-plugin-autostart = "2"
 

@@ -12,9 +12,9 @@
 //! 设计上把「信封解包」这一纯逻辑（[`unwrap_envelope`]）从 IO 中剥离，便于单测；
 //! 网络层用 `wiremock` 做端到端验证（见 tests/）。
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderValue;
 use serde::de::DeserializeOwned;
@@ -25,11 +25,13 @@ use vpn_api_types::{
         FeishuAuthPollResponse, FeishuAuthPollStatus, FeishuAuthStartResponse, LoginRequest,
         LoginResponse, LogoutRequest, RefreshRequest, RefreshResponse,
     },
+    group::MyAccessGroupDto,
     peer::{
         PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRegisterRequest, PeerRegisterResponse,
     },
     ApiResponse,
 };
+use vpn_obfs::ClockOffset;
 
 use crate::cluster::{Candidates, GatewayChoice, GatewayQuality, Selection};
 use crate::error::{CliError, CliResult};
@@ -88,8 +90,14 @@ pub struct ApiClient {
     refresh_lock: tokio::sync::Mutex<()>,
     device_key: Option<HeaderValue>,
     cluster_seen: AtomicBool,
-    /// 控制面时钟减本机时钟（秒），取自最近一次响应的 HTTP `Date`；见 [`clock_offset_from_date`]。
-    server_clock_offset: Arc<AtomicI64>,
+    clock: ClockOffset,
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Install the TLS crypto provider required by this client before any HTTP
@@ -148,7 +156,9 @@ impl ApiClient {
                     return attempt.error("too many redirects");
                 }
                 if attempt.previous().first().is_some_and(|origin| {
-                    origin.scheme() == "https" && origin.origin() != attempt.url().origin()
+                    origin.origin() != attempt.url().origin()
+                        || !attempt.url().username().is_empty()
+                        || attempt.url().password().is_some()
                 }) {
                     return attempt.stop();
                 }
@@ -156,6 +166,11 @@ impl ApiClient {
             }))
             .user_agent(concat!("vpn-cli/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let base_url = normalize_base_url(base_url.into());
+        validate_control_origin(&base_url)?;
+        if base_url.starts_with("http://") {
+            tracing::warn!("HTTP 控制面明文传输账号、令牌和密钥，请仅在可信网络中使用");
+        }
         Ok(Self::with_http(base_url, http))
     }
 
@@ -168,14 +183,16 @@ impl ApiClient {
             refresh_lock: tokio::sync::Mutex::new(()),
             device_key: None,
             cluster_seen: AtomicBool::new(false),
-            server_clock_offset: Arc::new(AtomicI64::new(0)),
+            clock: ClockOffset::new(),
         }
     }
 
-    /// Gateway identity is sent only to the authenticated HTTPS control origin.
+    /// Gateway identity is sent only to the explicitly configured control origin.
     pub fn with_device_key(mut self, key: &str) -> CliResult<Self> {
         let secure = reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
-            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
         });
         if secure {
             if key.len() != 64
@@ -350,40 +367,6 @@ impl ApiClient {
         Ok(resp.unwrap_or_default())
     }
 
-    /// 本机时钟相对控制面的偏差（秒，控制面减本机）。偏差很小时为 0。
-    ///
-    /// 混淆握手时间戳只允许 15 秒误差；Windows 默认约一周才自动对时，系统时间偏差
-    /// 超限时握手全部被丢弃。数据面用这个值校正时间戳，不依赖用户手动对时。
-    pub fn server_clock_offset_secs(&self) -> i64 {
-        self.server_clock_offset.load(Ordering::Relaxed)
-    }
-
-    /// 与本客户端共享、随每次控制面响应（心跳、网关上报等）更新的时钟偏差。
-    /// 隧道持有它，系统中途对时后无需重连即可跟上。
-    pub fn server_clock_offset(&self) -> Arc<AtomicI64> {
-        self.server_clock_offset.clone()
-    }
-
-    fn observe_server_clock(&self, response: &reqwest::Response) {
-        let Some(offset) = response
-            .headers()
-            .get(reqwest::header::DATE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|date| clock_offset_from_date(date, chrono::Utc::now().timestamp()))
-        else {
-            return;
-        };
-        let previous = self.server_clock_offset.swap(offset, Ordering::Relaxed);
-        if offset != previous && (offset != 0 || previous != 0) {
-            tracing::warn!(
-                stage = "clock_offset",
-                offset_secs = offset,
-                previous_secs = previous,
-                "本机系统时间与服务端不一致，数据通道握手将按服务端时间校正"
-            );
-        }
-    }
-
     pub fn cluster_seen(&self) -> bool {
         self.cluster_seen.load(Ordering::Relaxed)
     }
@@ -475,6 +458,34 @@ impl ApiClient {
         Ok(resp.error_for_status()?.text().await?)
     }
 
+    /// 当前用户的权限组及到期时间。旧服务端没有该端点(404 或回落到内嵌 SPA 的 HTML)
+    /// 时返回 `None`,调用方应隐藏该信息而不是报错。
+    pub async fn my_groups(&self) -> CliResult<Option<Vec<MyAccessGroupDto>>> {
+        const PATH: &str = "/api/v1/auth/me/groups";
+        let access = self.fresh_access().await?;
+        let do_req = |token: String| self.http.get(self.url(PATH)).bearer_auth(token).send();
+        let mut resp = do_req(access.clone()).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.refresh_after_rejection(&access).await?;
+            resp = do_req(self.require_access()?).await?;
+        }
+        let html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/html")
+            });
+        if resp.status() == reqwest::StatusCode::NOT_FOUND || html {
+            return Ok(None);
+        }
+        let text = resp.text().await?;
+        parse_and_unwrap(&text).map(Some)
+    }
+
     // === 内部 HTTP 辅助 ===
 
     async fn fresh_access(&self) -> CliResult<String> {
@@ -502,6 +513,37 @@ impl ApiClient {
         Ok(())
     }
 
+    /// 按控制面响应 `Date` 头估算的服务端时钟偏差，供混淆握手使用。
+    ///
+    /// 每次控制面请求（含 30 秒一次的心跳）都会刷新该值，已建立的隧道在下次握手时生效。
+    pub fn server_clock(&self) -> ClockOffset {
+        self.clock.clone()
+    }
+
+    fn observe_server_clock(&self, sent_ms: i64, headers: &reqwest::header::HeaderMap) {
+        let Some(date_ms) = headers
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
+            .map(|value| value.timestamp_millis())
+        else {
+            return;
+        };
+        let previous = self.clock.get_ms();
+        let Some(offset) = self.clock.observe(date_ms, sent_ms, unix_ms()) else {
+            return;
+        };
+        if offset != 0 && (offset - previous).abs() >= 2_000 {
+            tracing::warn!(
+                clock_offset_secs = offset / 1000,
+                "本机时钟与服务端相差约 {} 秒，已按服务端时间校正混淆握手；建议开启系统自动校时",
+                offset / 1000
+            );
+        } else if offset == 0 && previous != 0 {
+            tracing::info!("本机时钟已与服务端一致，取消时钟校正");
+        }
+    }
+
     fn require_access(&self) -> CliResult<String> {
         self.tokens
             .lock()
@@ -517,8 +559,9 @@ impl ApiClient {
         path: &str,
         body: &B,
     ) -> CliResult<T> {
+        let sent_ms = unix_ms();
         let resp = self.http.post(self.url(path)).json(body).send().await?;
-        self.observe_server_clock(&resp);
+        self.observe_server_clock(sent_ms, resp.headers());
         let text = resp.text().await?;
         parse_and_unwrap(&text)
     }
@@ -561,8 +604,9 @@ impl ApiClient {
                     .timeout(Duration::from_secs(10));
             }
         }
+        let sent_ms = unix_ms();
         let resp = request.send().await?;
-        self.observe_server_clock(&resp);
+        self.observe_server_clock(sent_ms, resp.headers());
         let status = resp.status();
         let legacy_spa = status.is_success()
             && resp
@@ -607,27 +651,6 @@ impl ApiClient {
     }
 }
 
-/// Offsets below this are left at 0: `Date` has one-second resolution and the
-/// response spends time in flight, so small differences are measurement noise and
-/// well within the obfuscation layer's 15-second tolerance.
-const MIN_CLOCK_CORRECTION_SECS: i64 = 3;
-/// A `Date` this far off is more likely a broken proxy than a skewed clock.
-const MAX_CLOCK_CORRECTION_SECS: i64 = 7 * 24 * 60 * 60;
-
-/// Server clock minus local clock in seconds, from an HTTP `Date` header.
-fn clock_offset_from_date(date: &str, local_now: i64) -> Option<i64> {
-    let server = chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp();
-    let offset = server - local_now;
-    if offset.abs() > MAX_CLOCK_CORRECTION_SECS {
-        return None;
-    }
-    Some(if offset.abs() < MIN_CLOCK_CORRECTION_SECS {
-        0
-    } else {
-        offset
-    })
-}
-
 // Start from request dispatch so network latency cannot extend token validity.
 fn refresh_deadline(started: Instant, ttl_secs: i64) -> Instant {
     let seconds = (ttl_secs.max(0) as u64).saturating_sub(60);
@@ -637,6 +660,22 @@ fn refresh_deadline(started: Instant, ttl_secs: i64) -> Instant {
 }
 
 /// 规整 base_url：去掉末尾的 `/`，避免拼接出 `//`。
+fn validate_control_origin(value: &str) -> CliResult<()> {
+    let url = reqwest::Url::parse(value).map_err(|_| CliError::Invalid("服务端地址无效".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CliError::Invalid(
+            "服务端地址须为 HTTP/HTTPS 源地址，不得包含凭据、查询参数或片段".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_base_url(mut url: String) -> String {
     while url.ends_with('/') {
         url.pop();
@@ -647,22 +686,6 @@ fn normalize_base_url(mut url: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clock_offset_comes_from_the_http_date_header() {
-        // Wed, 02 Dec 2026 11:51:16 GMT
-        let server = 1_796_212_276;
-        let date = "Wed, 02 Dec 2026 11:51:16 GMT";
-        assert_eq!(clock_offset_from_date(date, server), Some(0));
-        // Second-resolution noise is not corrected.
-        assert_eq!(clock_offset_from_date(date, server - 2), Some(0));
-        assert_eq!(clock_offset_from_date(date, server + 2), Some(0));
-        // Local clock 40s behind / 5 minutes ahead of the server.
-        assert_eq!(clock_offset_from_date(date, server - 40), Some(40));
-        assert_eq!(clock_offset_from_date(date, server + 300), Some(-300));
-        assert_eq!(clock_offset_from_date("not a date", server), None);
-        assert_eq!(clock_offset_from_date(date, server - 30 * 86_400), None);
-    }
 
     #[tokio::test]
     async fn cluster_detection_accepts_old_server_spa_fallback() {
@@ -758,6 +781,29 @@ mod tests {
         let body = envelope_json::<()>(error_codes::TOKEN_EXPIRED, "token 过期", None);
         let err = parse_and_unwrap::<()>(&body).unwrap_err();
         assert!(err.is_token_expired());
+    }
+
+    #[test]
+    fn explicit_http_origin_and_identity_are_supported() {
+        let client = ApiClient::new("http://vpn.example:8080/")
+            .unwrap()
+            .with_device_key(&"a".repeat(64))
+            .unwrap();
+        assert!(client.device_key.is_some());
+        assert_eq!(
+            ApiClient::new("http://vpn.example:8080/prefix")
+                .unwrap()
+                .base_url,
+            "http://vpn.example:8080/prefix"
+        );
+        for bad in [
+            "ftp://vpn.example",
+            "http://user:pw@vpn.example",
+            "http://vpn.example?q=1",
+            "http://vpn.example#x",
+        ] {
+            assert!(ApiClient::new(bad).is_err());
+        }
     }
 
     #[test]

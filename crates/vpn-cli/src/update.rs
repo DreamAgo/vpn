@@ -1,6 +1,6 @@
 //! Linux unattended updates. The timer runs a separate, known-working copy of
 //! vpn-cli, so a broken replacement cannot disable recovery. No VPN credentials
-//! are needed to fetch the public HTTPS manifest/packages.
+//! are needed to fetch the public manifest/packages at the explicitly configured HTTP(S) origin.
 use crate::ipc::{self, ConnState, IpcRequest, IpcResponse};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -122,20 +122,26 @@ fn remove_synced(path: &Path) -> Result<()> {
 
 fn endpoint(server: &str) -> Result<Url> {
     let mut url = secure_url(server)?;
-    ensure!(url.path() == "/", "更新服务地址只接受 HTTPS 域名和端口");
+    if url.scheme() == "http" {
+        tracing::warn!("HTTP 更新清单为明文传输，请仅使用可信网络；更新包仍校验签名");
+    }
+    ensure!(
+        url.path() == "/",
+        "更新服务地址只接受 HTTP/HTTPS 主机和端口"
+    );
     url.set_path("/updates/latest.json");
     Ok(url)
 }
 fn secure_url(value: &str) -> Result<Url> {
     let url = Url::parse(value)?;
     ensure!(
-        url.scheme() == "https"
+        matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "更新地址必须为 HTTPS，不能包含凭证、查询参数或片段"
+        "更新地址必须为 HTTP/HTTPS，不能包含凭证、查询参数或片段"
     );
     Ok(url)
 }
@@ -703,14 +709,17 @@ mod tests {
         assert!(lock(dir.path()).is_ok());
     }
     #[test]
-    fn updates_are_https_same_origin_and_stable_versions() {
+    fn updates_are_http_same_origin_and_stable_versions() {
+        let http = endpoint("http://vpn.example:8080").unwrap();
+        assert!(package_url(&http, "http://vpn.example:8080/updates/releases/a/x.bin").is_ok());
+        assert!(package_url(&http, "https://vpn.example:8080/updates/releases/a/x.bin").is_err());
         let source = endpoint("https://vpn.example:8443").unwrap();
         assert_eq!(
             source.as_str(),
             "https://vpn.example:8443/updates/latest.json"
         );
         for bad in [
-            "http://vpn.example",
+            "ftp://vpn.example",
             "https://user@vpn.example",
             "https://vpn.example/path",
             "https://vpn.example?q=1",

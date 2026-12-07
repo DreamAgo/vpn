@@ -22,6 +22,7 @@ import {
   feishuLogin,
   feishuLoginAvailable,
   logout,
+  myAccessGroups,
   notify,
   quitApp,
   readRecentLogs,
@@ -31,10 +32,13 @@ import {
   syncTrayState,
 } from "./api";
 import { formatBytes, formatDuration, formatRate } from "./format";
+import { describeExpiry, nearestExpiry, type AccessGroup } from "./accessGroups";
 import { useTrafficRates } from "./useTrafficRates";
 
 const POLL_MS = 2500;
 const BACKEND_FAILURE_THRESHOLD = 2;
+// 权限组期限变化频率低,定期刷新即可;打开账号页时也会立即刷新。
+const ACCESS_GROUPS_POLL_MS = 10 * 60 * 1000;
 
 const STATE_META: Record<ConnState, { label: string; detail: string }> = {
   connected: { label: "已连接", detail: "流量正在通过安全链路转发" },
@@ -90,6 +94,8 @@ export default function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [server, setServer] = useState<string>("");
   const [currentUser, setCurrentUser] = useState<string | null>(null);
+  // null = 尚未取得或服务端不支持,界面隐藏权限期限。
+  const [accessGroups, setAccessGroups] = useState<AccessGroup[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [tick, setTick] = useState(0);
@@ -290,6 +296,28 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [checkUpdates, loggedIn, server]);
 
+  const loadAccessGroups = useCallback(async () => {
+    try {
+      setAccessGroups(await myAccessGroups());
+    } catch {
+      // 网络抖动时保留上次结果;登出时由下方 effect 清空。
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn) {
+      setAccessGroups(null);
+      return;
+    }
+    void loadAccessGroups();
+    const timer = window.setInterval(() => void loadAccessGroups(), ACCESS_GROUPS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [loadAccessGroups, loggedIn, server, currentUser]);
+
+  useEffect(() => {
+    if (showSettings && settingsTab === "account" && loggedIn) void loadAccessGroups();
+  }, [loadAccessGroups, loggedIn, settingsTab, showSettings]);
+
   void tick;
 
   const onConnect = async () => {
@@ -483,6 +511,13 @@ export default function App() {
                     : meta.detail}
               </div>
               <CurrentAccount username={currentUser} />
+              <AccessExpirySummary
+                groups={accessGroups}
+                onOpen={() => {
+                  setSettingsTab("account");
+                  setShowSettings(true);
+                }}
+              />
             </div>
           </div>
 
@@ -533,6 +568,7 @@ export default function App() {
           status={status}
           server={server}
           currentUser={currentUser}
+          accessGroups={accessGroups}
           busy={busy}
           updateBusy={updateBusy}
           updateVersion={updateVersion}
@@ -723,6 +759,59 @@ function CurrentAccount({
   );
 }
 
+function AccessExpirySummary({
+  groups,
+  onOpen,
+}: {
+  groups: AccessGroup[] | null;
+  onOpen: () => void;
+}) {
+  const summary = groups ? nearestExpiry(groups, Date.now()) : null;
+  if (!summary) return null;
+  const { group, view, others } = summary;
+  const text = `${group.group_name} · ${view.remaining ?? (view.tone === "expired" ? "已到期" : view.label)}`;
+  return (
+    <button
+      className="current-account access-summary"
+      data-tone={view.tone}
+      title={`${group.group_name}:${view.label}${others > 0 ? `(另有 ${others} 个有期限的权限组)` : ""}`}
+      onClick={onOpen}
+    >
+      <span className="current-account-label">权限到期</span>
+      <strong className="current-account-value">{text}</strong>
+      {others > 0 && <span className="access-more">+{others}</span>}
+    </button>
+  );
+}
+
+function AccessGroupList({ groups }: { groups: AccessGroup[] | null }) {
+  if (groups == null) return null;
+  const now = Date.now();
+  return (
+    <div className="access-card">
+      <div className="small-label">权限组</div>
+      {groups.length === 0 ? (
+        <div className="access-empty">暂无权限组,请联系管理员或发起审批</div>
+      ) : (
+        <ul className="access-list">
+          {groups.map((group) => {
+            const view = describeExpiry(group.expires_at, now);
+            return (
+              <li key={group.group_id} className="access-item" data-tone={view.tone}>
+                <span className="access-name" title={group.group_name}>{group.group_name}</span>
+                <span className="access-expiry">
+                  <span>{view.label}</span>
+                  {view.remaining && <em>{view.remaining}</em>}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function SettingsPanel({
   tab,
   onTabChange,
@@ -730,6 +819,7 @@ function SettingsPanel({
   status,
   server,
   currentUser,
+  accessGroups,
   busy,
   updateBusy,
   updateVersion,
@@ -757,6 +847,7 @@ function SettingsPanel({
   status: StatusResponse | null;
   server: string;
   currentUser: string | null;
+  accessGroups: AccessGroup[] | null;
   busy: boolean;
   updateBusy: boolean;
   updateVersion: string | null;
@@ -901,6 +992,7 @@ function SettingsPanel({
           {tab === "account" && (
             <div className="stack">
               <CurrentAccount username={currentUser} card />
+              <AccessGroupList groups={accessGroups} />
               <label className="toggle-row">
                 <span>
                   <strong>开机自启</strong>
@@ -1294,6 +1386,9 @@ function LoginView({
               onChange={(e) => setServer(e.target.value)}
             />
           </Field>
+          {server.trim().toLowerCase().startsWith("http://") && (
+            <div role="status">HTTP 会明文传输密码、令牌和密钥，请仅在可信网络中使用。</div>
+          )}
           <Field label="用户名">
             <input
               type="text"

@@ -18,6 +18,9 @@ class MainActivity : Activity() {
     private lateinit var password: EditText
     private lateinit var state: TextView
     private lateinit var account: TextView
+    private lateinit var accessGroupsLabel: TextView
+    private lateinit var accessGroupsBox: LinearLayout
+    private var accessGroupsRequest = 0
     private lateinit var detail: TextView
     private lateinit var updateText: TextView
     private lateinit var activityEvents: LinearLayout
@@ -158,6 +161,8 @@ class MainActivity : Activity() {
         val profile = design.card(mine)
         account = design.text(profile, "", 22f, bold = true)
         design.text(profile, "已登录工作账号", 12f, design.muted)
+        accessGroupsLabel = design.text(mine, "权限组", 12f, design.muted).apply { visibility = android.view.View.GONE }
+        accessGroupsBox = design.card(mine).apply { visibility = android.view.View.GONE; setPadding(design.dp(16), design.dp(8), design.dp(16), design.dp(8)) }
         design.text(mine, "工作空间", 12f, design.muted)
         serverRow = design.button(mine, "服务地址") { serverSheet() }
         design.button(mine, "修改密码") { if (!busy) afterDisconnect { passwordDialog() } }
@@ -176,6 +181,7 @@ class MainActivity : Activity() {
         design.gap(login, 16)
         design.text(login, "服务地址", 12f, design.muted)
         server = design.field(login, "https://vpn.example.com", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        design.text(login, "选择 HTTP 会明文传输密码、令牌和密钥，请仅在可信网络中使用。", 12f, design.muted)
         mutableButtons.add(design.button(login, "使用飞书登录", true) { feishuLogin() })
         design.text(login, "或使用账号密码", 12f, design.muted).also(design::centered)
         username = design.field(login, "账号", InputType.TYPE_CLASS_TEXT)
@@ -210,6 +216,44 @@ class MainActivity : Activity() {
         visiblePage = index; pages.displayedChild = index
         tabButtons.forEachIndexed { i, button -> button.setTextColor(if (i == index) design.blue else design.muted); button.isSelected = i == index; button.setCompoundDrawablesWithIntrinsicBounds(null, NativeLineIcon(design.dp(22), if (i == index) design.blue else design.muted, if (i == 0) 4 else i), null, null) }
         if (index == 1) refreshActivities()
+        if (index == 2) refreshAccessGroups()
+    }
+    /** 后台只读查询权限组期限，不占用 work() 的操作锁；会话切换后迟到的结果会被丢弃。 */
+    private fun refreshAccessGroups() {
+        if (!::api.isInitialized || !sessionVisible) { renderAccessGroups(null); return }
+        val request = ++accessGroupsRequest; val identity = sessionIdentity; val client = api
+        Thread {
+            val groups = try {
+                client.accessGroups(PhysicalNetwork.choose(getSystemService(ConnectivityManager::class.java)))
+            } catch (e: Exception) { Diagnostics.event("权限组查询失败：${e.javaClass.simpleName} ${Diagnostics.logError(e)}"); return@Thread }
+            runOnUiThread { if (!destroyed && request == accessGroupsRequest && identity == sessionIdentity && sessionVisible) renderAccessGroups(groups) }
+        }.apply { isDaemon = true; name = "access-groups" }.start()
+    }
+    private fun renderAccessGroups(groups: List<AccessGroup>?) {
+        accessGroupsBox.removeAllViews()
+        val visibility = if (groups == null) android.view.View.GONE else android.view.View.VISIBLE
+        accessGroupsLabel.visibility = visibility; accessGroupsBox.visibility = visibility
+        if (groups == null) return
+        if (groups.isEmpty()) { design.text(accessGroupsBox, "暂无权限组，请联系管理员或发起审批", 13f, design.muted); return }
+        val now = System.currentTimeMillis()
+        groups.forEach { group ->
+            val expiry = group.expiry(now)
+            val row = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL; setPadding(0, design.dp(4), 0, design.dp(4)) }
+            accessGroupsBox.addView(row, LinearLayout.LayoutParams(-1, -2))
+            row.addView(TextView(this).apply {
+                text = group.name; textSize = 14f; setTextColor(design.ink); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(TextView(this).apply {
+                text = expiry.label; textSize = 12f; gravity = android.view.Gravity.END; setPadding(design.dp(12), 0, 0, 0)
+                setTextColor(when (expiry.tone) {
+                    AccessGroup.Tone.PERMANENT -> android.graphics.Color.rgb(16, 150, 105)
+                    AccessGroup.Tone.OK -> design.muted
+                    AccessGroup.Tone.WARN -> android.graphics.Color.rgb(217, 119, 6)
+                    AccessGroup.Tone.EXPIRED -> android.graphics.Color.rgb(220, 38, 38)
+                })
+            }, LinearLayout.LayoutParams(-2, -2))
+        }
     }
     private fun refreshActivities() {
         val logs = Diagnostics.snapshot()
@@ -315,7 +359,8 @@ class MainActivity : Activity() {
     } }
     private fun serverSheet() { sheet("服务地址") { box ->
         design.text(box, connectedServer, 16f, bold = true)
-        design.text(box, "更换服务需要退出当前账号，并在登录页填写新的 HTTPS 地址。", 13f, design.muted)
+        if (connectedServer.startsWith("http://")) design.text(box, "当前使用 HTTP，账号、令牌和密钥明文传输。", 13f, design.muted)
+        design.text(box, "更换服务需要退出当前账号，并在登录页填写新的 HTTP/HTTPS 地址。", 13f, design.muted)
         design.button(box, "更换服务并重新登录") { if (!busy) afterDisconnect { work("退出登录") { client -> client.logout(); ui { candidate = null; ready = null; reloadAccount(); server.text.clear(); sheetDialog?.dismiss() } } } }
     } }
     private fun updateSheet() { sheet("应用更新") { box ->
@@ -363,6 +408,7 @@ class MainActivity : Activity() {
             if (sessionInitialized && (identity != sessionIdentity || !authenticated)) { candidate = null; ready = null }
             if (sessionVisible && !authenticated && TunnelService.status.startsWith("连接停止")) state.text = TunnelService.status
             sessionVisible = authenticated; sessionIdentity = identity
+            ++accessGroupsRequest; renderAccessGroups(null); if (authenticated && visiblePage == 2) refreshAccessGroups()
             account.text = saved.optString("username").ifBlank { "工作账号" }
             workspace.text = connectedServer.ifBlank { "工作网络" }
         }

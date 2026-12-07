@@ -261,9 +261,6 @@ pub struct TunnelTransport {
     pub psk: Zeroizing<String>,
     /// 外层路径 MTU。
     pub path_mtu: u16,
-    /// 握手时间戳的时钟校正（秒，控制面减本机），由控制面响应持续更新，
-    /// 见 [`ApiClient::server_clock_offset`]。
-    pub clock_offset: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl std::fmt::Debug for TunnelTransport {
@@ -272,10 +269,6 @@ impl std::fmt::Debug for TunnelTransport {
             .debug_struct("TunnelTransport")
             .field("mode", &self.mode)
             .field("path_mtu", &self.path_mtu)
-            .field(
-                "clock_offset_secs",
-                &self.clock_offset.load(std::sync::atomic::Ordering::Relaxed),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -473,8 +466,6 @@ pub async fn connect_once_with_retry(
                 mode: transport.mode,
                 psk: transport.psk,
                 path_mtu: transport.path_mtu,
-                // Already measured on the connect response that delivered this transport.
-                clock_offset: api.server_clock_offset(),
             })
         })
         .transpose()?;
@@ -528,6 +519,7 @@ pub async fn connect_once_with_retry(
 /// 不再 shell-out 到 `wg`/`wg-quick`/`wireguard.exe`——隧道在进程内完成（见
 /// [`crate::wg_userspace`]）。仅需 root/管理员开 TUN 设备。转发任务在 `shutdown`
 /// 置位后自行清理（删路由、关设备），故 [`tear_down_tunnel`] 只需触发该信号。
+#[allow(clippy::too_many_arguments)]
 pub async fn bring_up_tunnel(
     iface: &str,
     keypair: &vpn_wireguard::WgKeypair,
@@ -539,6 +531,8 @@ pub async fn bring_up_tunnel(
     traffic: Option<SharedState>,
     // 实时路由更新接收端(P1.4);None 时不支持热更新。
     routes_rx: Option<tokio::sync::watch::Receiver<RoutePolicy>>,
+    // 控制面估算的服务端时钟偏差（[`crate::api::ApiClient::server_clock`]），用于混淆握手。
+    clock: vpn_obfs::ClockOffset,
 ) -> CliResult<tokio::task::JoinHandle<CliResult<()>>> {
     let vpn_ip: std::net::Ipv4Addr = params
         .vpn_ip
@@ -568,6 +562,7 @@ pub async fn bring_up_tunnel(
         shutdown_tx,
         traffic,
         routes_rx,
+        clock,
     )
     .await
 }
@@ -966,7 +961,7 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
                         stage = "handshake_retry",
                         delay_secs = delay.as_secs(),
                         attempt = handshake_backoff.attempt(),
-                        clock_offset_secs = api.server_clock_offset_secs(),
+                        clock_offset_ms = api.server_clock().get_ms(),
                         "VPN 数据通道多次未能握手，稍后重试"
                     );
                     state
@@ -1068,6 +1063,7 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
                             sd_tx.clone(),
                             Some(state.clone()),
                             Some(routes_rx),
+                            api.server_clock(),
                         )
                         .await
                         {

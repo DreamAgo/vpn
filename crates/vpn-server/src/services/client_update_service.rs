@@ -425,8 +425,7 @@ impl ClientUpdateService {
 }
 fn normalize_base(value: &str) -> Result<String> {
     let url = reqwest::Url::parse(value).map_err(|_| "请先设置客户端可访问的服务端地址")?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if (url.scheme() != "https" && !(local && url.scheme() == "http"))
+    if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -434,7 +433,7 @@ fn normalize_base(value: &str) -> Result<String> {
         || url.fragment().is_some()
         || url.path() != "/"
     {
-        return Err("服务端地址须为 HTTPS 域名及端口，不包含路径、账号或查询参数".into());
+        return Err("服务端地址须为 HTTP/HTTPS 主机及端口，不包含路径、账号或查询参数".into());
     }
     Ok(url.origin().ascii_serialization())
 }
@@ -770,6 +769,22 @@ async fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mirror_accepts_explicit_http_origin() {
+        assert_eq!(
+            normalize_base("http://vpn.example:8080/").unwrap(),
+            "http://vpn.example:8080"
+        );
+        for bad in [
+            "ftp://vpn.example",
+            "http://u:p@vpn.example",
+            "http://vpn.example/path",
+            "http://vpn.example?q=1",
+        ] {
+            assert!(normalize_base(bad).is_err());
+        }
+    }
+
     #[test]
     fn proxy_validation_and_old_settings() {
         assert_eq!(normalize_proxy("  ").unwrap(), "");

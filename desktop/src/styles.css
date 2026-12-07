@@ -385,6 +385,113 @@ button:disabled {
   background: var(--panel-2);
 }
 
+.access-summary {
+  width: 100%;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.status-copy .access-summary {
+  margin-top: 4px;
+}
+
+.access-summary .current-account-value {
+  flex: 0 1 auto;
+  font-family: inherit;
+}
+
+.access-summary[data-tone="warn"] .current-account-value {
+  color: var(--warning);
+}
+
+.access-summary[data-tone="expired"] .current-account-value {
+  color: var(--danger);
+}
+
+.access-summary:hover .current-account-value {
+  text-decoration: underline;
+}
+
+.access-more {
+  flex: none;
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+
+.access-card {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel-2);
+}
+
+.access-empty {
+  margin-top: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.access-list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.access-item {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.access-name {
+  min-width: 0;
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-expiry {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--ink-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.access-expiry em {
+  font-style: normal;
+  font-family: inherit;
+  color: var(--ink-faint);
+}
+
+.access-item[data-tone="permanent"] .access-expiry {
+  color: var(--success);
+  font-family: inherit;
+}
+
+.access-item[data-tone="warn"] .access-expiry,
+.access-item[data-tone="warn"] .access-expiry em {
+  color: var(--warning);
+}
+
+.access-item[data-tone="expired"] .access-expiry {
+  color: var(--danger);
+}
+
 .primary-action,
 .secondary-action,
 .text-button {

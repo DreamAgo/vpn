@@ -5,10 +5,11 @@ import org.json.JSONObject
 import java.net.URL
 import java.io.IOException
 import java.security.SecureRandom
-import javax.net.ssl.HttpsURLConnection
+import java.net.HttpURLConnection
 
 internal class GatewayPending : IOException("VPN 网关切换暂未就绪")
 private class GatewayListMissing : IOException("VPN 网关列表不可用")
+private class AccessGroupsUnsupported : IOException("服务器不支持查询权限组")
 
 class ApiError(val code: Int, message: String) : Exception(message) {
     val fatal: Boolean get() = code in setOf(1002, 1004, 1007, 3002)
@@ -18,8 +19,11 @@ class ApiError(val code: Int, message: String) : Exception(message) {
 /** One lock serializes refresh and all session changes; normal TLS verification stays enabled. */
 class Api(private val vault: CredentialStore, private val exchange: ((String, JSONObject, String?) -> JSONObject)? = null) {
     @Volatile var network: Network? = null
-    @Volatile private var connection: HttpsURLConnection? = null
+    @Volatile private var connection: HttpURLConnection? = null
     @Volatile private var cancelled = false
+    /** 最近一次控制面响应的时钟样本（Date 头与本机收发时间），供数据面校正混淆握手时间戳。 */
+    @Volatile var clockSample: JSONObject? = null
+        private set
     private var session = vault.read()
     private val commitLock = Any()
     fun cancel() { synchronized(commitLock) { cancelled = true }; connection?.disconnect() }
@@ -51,8 +55,7 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
         }
     }
     @Synchronized fun login(server: String, username: String, password: String): Boolean {
-        val url = URL(server.trim().trimEnd('/'))
-        require(url.protocol == "https" && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTPS 服务器地址（不含路径）" }
+        val url = URL(validServer(server))
         val previous = session
         session = JSONObject().put("server", url.toString().trimEnd('/'))
         try {
@@ -71,12 +74,13 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
         try { return once(path, body, false, method) } finally { session = previous }
     }
     @Synchronized fun acceptFeishu(server: String, response: JSONObject) {
+        val normalized = validServer(server)
         val previous = session
         try {
             val user = response.getString("username").also { require(it.isNotBlank()) }
             val login = response.getJSONObject("login")
-            val identity = deviceIdentity(server, user, previous)
-            session = JSONObject().put("server", server).put("username", user)
+            val identity = deviceIdentity(normalized, user, previous)
+            session = JSONObject().put("server", normalized).put("username", user)
                 .put("access", login.getString("access_token")).put("refresh", login.getString("refresh_token"))
                 .put("mustChange", login.optBoolean("must_change_password"))
             applyDeviceIdentity(identity)
@@ -94,13 +98,30 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             cleanup.logout()
         } catch (_: Exception) { /* best effort: never persist a late session */ }
     }
+    /** 当前账号的权限组与到期时间；旧服务器无该接口时返回 null。只读查询：刷新出的令牌不落盘，避免与登出等会话变更竞争。 */
+    fun accessGroups(via: Network? = network): List<AccessGroup>? {
+        val snapshot = saved()
+        if (!snapshot.has("refresh")) return null
+        val reader = Api(object : CredentialStore {
+            override fun read() = JSONObject(snapshot.toString())
+            override fun write(value: JSONObject) {}
+            override fun clear() {}
+        }, exchange).also { it.network = via }
+        return try { AccessGroup.parse(reader.post(ACCESS_GROUPS, JSONObject(), method = "GET").optJSONArray("items")) }
+        catch (_: AccessGroupsUnsupported) { null }
+    }
     private fun ensureResponseActive(path: String, response: JSONObject) {
         if (cancelled) { if (path == "/auth/feishu/poll") revokeFeishu(session.getString("server"), response.optJSONObject("data") ?: JSONObject()); error("操作已取消") }
     }
     companion object {
+        private const val ACCESS_GROUPS = "/auth/me/groups"
+        /** 数组型 data 包装为 {"items": [...]}，便于沿用对象返回值。 */
+        private fun data(response: JSONObject): JSONObject = response.optJSONObject("data")
+            ?: response.optJSONArray("data")?.let { JSONObject().put("items", it) } ?: JSONObject()
         fun validServer(input: String): String {
-            val url = URL(input.trim().trimEnd('/'))
-            require(url.protocol == "https" && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTPS 服务器地址（不含路径）" }
+            val value = input.trim().trimEnd('/')
+            val url = URL(if (value.contains("://")) value else "https://$value")
+            require(url.protocol in setOf("http", "https") && url.host.isNotEmpty() && url.userInfo == null && url.query == null && url.ref == null && (url.path.isEmpty() || url.path == "/")) { "请输入 HTTP/HTTPS 服务器地址（不含路径）" }
             return url.toString().trimEnd('/')
         }
     }
@@ -133,8 +154,8 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
         if (quality != null) body.put("quality", quality.toJson())
         post("/cluster/confirm", body)
     }
-    @Synchronized private fun post(path: String, body: JSONObject, auth: Boolean = true): JSONObject {
-        try { return once(path, body, auth) }
+    @Synchronized private fun post(path: String, body: JSONObject, auth: Boolean = true, method: String = "POST"): JSONObject {
+        try { return once(path, body, auth, method) }
         catch (e: ApiError) {
             if (auth && e.code == 1002 && session.has("refresh")) {
                 try {
@@ -142,7 +163,7 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
                     session.put("access", data.getString("access_token"))
                     if (data.has("refresh_token")) session.put("refresh", data.getString("refresh_token"))
                     save()
-                    return once(path, if (path == "/auth/logout") JSONObject().put("refresh_token", session.getString("refresh")) else body, true)
+                    return once(path, if (path == "/auth/logout") JSONObject().put("refresh_token", session.getString("refresh")) else body, true, method)
                 } catch (refreshError: ApiError) {
                     if (refreshError.fatal) { clearSession() }
                     throw refreshError
@@ -159,10 +180,10 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             ensureResponseActive(path, response)
             val code = response.getInt("code")
             if (code != 0) throw ApiError(code, response.optString("message", "请求失败 ($code)"))
-            return response.optJSONObject("data") ?: JSONObject()
+            return data(response)
         }
         val physical = network ?: throw java.io.IOException("没有可用物理网络")
-        val conn = physical.openConnection(URL(session.getString("server") + "/api/v1" + path)) as HttpsURLConnection
+        val conn = physical.openConnection(URL(validServer(session.getString("server")) + "/api/v1" + path)) as HttpURLConnection
         connection = conn
         try {
             check(!cancelled) { "操作已取消" }
@@ -176,10 +197,16 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
                     session.optString("deviceKey").takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("X-Vpn-Device-Key", it) }
                 }
             }
+            val sentMs = System.currentTimeMillis()
             if (method != "GET") conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
+            val receivedMs = System.currentTimeMillis()
+            conn.date.takeIf { it > 0 }?.let { dateMs ->
+                clockSample = JSONObject().put("date_ms", dateMs).put("sent_ms", sentMs).put("received_ms", receivedMs)
+            }
             val legacySpa = status in 200..299 && conn.contentType?.substringBefore(';')?.trim().equals("text/html", ignoreCase = true)
             if (path == "/cluster/candidates" && (status == 404 || legacySpa)) throw GatewayListMissing()
+            if (path == ACCESS_GROUPS && (status == 404 || legacySpa)) throw AccessGroupsUnsupported()
             if (status == 409 && (path == "/cluster/connect" || path == "/cluster/confirm")) throw GatewayPending()
             if (status in 300..399) throw java.io.IOException("服务器重定向被拒绝")
             val stream = if (status >= 400) conn.errorStream else conn.inputStream
@@ -196,7 +223,7 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             if (status == 409 && path == "/peers/register" && code == 6001) throw GatewayPending()
             if (code != 0) throw ApiError(code, result.optString("message", "请求失败 ($code)"))
             if (status !in 200..299) throw java.io.IOException("HTTP $status")
-            return result.optJSONObject("data") ?: JSONObject()
+            return data(result)
         } finally { conn.disconnect(); if (connection === conn) connection = null }
     }
 }

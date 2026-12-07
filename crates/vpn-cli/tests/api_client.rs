@@ -4,6 +4,7 @@
 
 use vpn_api_types::{
     auth::{FeishuAuthPollResponse, FeishuAuthPollStatus, LoginResponse, RefreshResponse},
+    group::MyAccessGroupDto,
     peer::{PeerRegisterRequest, PeerRegisterResponse},
     ApiResponse,
 };
@@ -490,4 +491,171 @@ async fn proactive_refresh_failure_does_not_send_stale_heartbeat() {
         loss_pct: None,
     };
     assert!(client.heartbeat(&req).await.unwrap_err().is_token_expired());
+}
+
+#[tokio::test]
+async fn http_identity_is_sent_but_cross_origin_redirects_never_receive_credentials() {
+    let source = MockServer::start().await;
+    let other = MockServer::start().await;
+    let key = "a".repeat(64);
+    Mock::given(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok_envelope(LoginResponse {
+                access_token: "private-access".into(),
+                refresh_token: "private-refresh".into(),
+                access_expires_in: 900,
+                must_change_password: false,
+            })),
+        )
+        .mount(&source)
+        .await;
+    Mock::given(path("/api/v1/peers/heartbeat"))
+        .and(header("x-vpn-device-key", key.as_str()))
+        .and(header("authorization", "Bearer private-access"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("{}/capture", other.uri())),
+        )
+        .expect(1)
+        .mount(&source)
+        .await;
+    let client = ApiClient::new(source.uri())
+        .unwrap()
+        .with_device_key(&key)
+        .unwrap();
+    client.login("alice", "pw").await.unwrap();
+    assert!(client
+        .heartbeat(&vpn_api_types::peer::PeerHeartbeatRequest {
+            endpoint: None,
+            wg_public_key: None,
+            rtt_ms: None,
+            loss_pct: None
+        })
+        .await
+        .is_err());
+    assert!(other.received_requests().await.unwrap().is_empty());
+    source.reset().await;
+    Mock::given(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("{}/capture", other.uri())),
+        )
+        .mount(&source)
+        .await;
+    assert!(client.login("alice", "private-password").await.is_err());
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+async fn logged_in_client(server: &MockServer) -> ApiClient {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok_envelope(LoginResponse {
+                access_token: "atk".into(),
+                refresh_token: "rtk".into(),
+                access_expires_in: 900,
+                must_change_password: false,
+            })),
+        )
+        .mount(server)
+        .await;
+    let client = ApiClient::new(server.uri()).unwrap();
+    client.login("alice", "pw").await.unwrap();
+    client
+}
+
+#[tokio::test]
+async fn my_groups_returns_expiry_per_group() {
+    let server = MockServer::start().await;
+    let groups = vec![
+        MyAccessGroupDto {
+            group_id: "g1".into(),
+            group_name: "研发".into(),
+            expires_at: Some(1_800_000_000_000),
+        },
+        MyAccessGroupDto {
+            group_id: "g2".into(),
+            group_name: "运维".into(),
+            expires_at: None,
+        },
+    ];
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/me/groups"))
+        .and(header("authorization", "Bearer atk"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_envelope(groups.clone())))
+        .mount(&server)
+        .await;
+    let client = logged_in_client(&server).await;
+    assert_eq!(client.my_groups().await.unwrap(), Some(groups));
+}
+
+#[tokio::test]
+async fn my_groups_is_none_on_servers_without_the_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/me/groups"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("<!doctype html><html></html>", "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let client = logged_in_client(&server).await;
+    assert_eq!(client.my_groups().await.unwrap(), None);
+}
+
+fn http_date(offset_secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(offset_secs))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+#[tokio::test]
+async fn control_plane_responses_track_the_server_clock_offset() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Date", http_date(180).as_str())
+                .set_body_json(ok_envelope(LoginResponse {
+                    access_token: "atk".into(),
+                    refresh_token: "rtk".into(),
+                    access_expires_in: 900,
+                    must_change_password: false,
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/peers/heartbeat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Date", http_date(0).as_str())
+                .set_body_json(serde_json::json!({
+                    "code": 0, "message": "ok", "data": null, "request_id": "req", "timestamp": 1
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(server.uri()).unwrap();
+    let clock = client.server_clock();
+    assert_eq!(clock.get_ms(), 0);
+
+    client.login("alice", "pw").await.unwrap();
+    let offset = clock.get_ms();
+    assert!((178_000..=182_000).contains(&offset), "{offset}");
+
+    // 本机时钟恢复正常（服务端 Date 与本机一致）后取消校正。
+    client
+        .heartbeat(&vpn_api_types::peer::PeerHeartbeatRequest {
+            endpoint: None,
+            wg_public_key: None,
+            rtt_ms: None,
+            loss_pct: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(clock.get_ms(), 0);
 }

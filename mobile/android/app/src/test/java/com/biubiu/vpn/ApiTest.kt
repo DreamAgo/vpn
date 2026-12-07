@@ -6,6 +6,14 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 
 class ApiTest {
+    @Test fun explicitHttpOriginIsAcceptedButUnsafeAddressesAreRejected() {
+        assertEquals("http://vpn.example:8080", Api.validServer(" http://vpn.example:8080/ "))
+        assertEquals("https://vpn.example", Api.validServer("vpn.example"))
+        for (bad in listOf("ftp://vpn.example", "http://u:p@vpn.example", "http://vpn.example/path", "http://vpn.example?q=1", "http://vpn.example#x")) {
+            try { Api.validServer(bad); fail(bad) } catch (_: IllegalArgumentException) {} catch (_: java.net.MalformedURLException) {}
+        }
+    }
+
     private class MemoryStore : CredentialStore {
         var value = JSONObject().put("server", "https://example.com").put("access", "old").put("refresh", "refresh").put("public", "public")
         var writes = 0
@@ -89,6 +97,25 @@ class ApiTest {
         assertEquals(0, api.heartbeat().length())
         assertEquals(listOf("/peers/heartbeat", "/auth/refresh", "/peers/heartbeat"), calls)
         assertEquals("new", store.value.getString("access"))
+    }
+    @Test fun accessGroupsRefreshesWithoutPersistingTokens() {
+        val store = MemoryStore(); val calls = mutableListOf<String>()
+        val api = Api(store) { path, _, token ->
+            calls.add(path)
+            when {
+                path == "/auth/refresh" -> ok(JSONObject().put("access_token", "new"))
+                token == "old" -> expired()
+                else -> JSONObject().put("code", 0).put("data", org.json.JSONArray()
+                    .put(JSONObject().put("group_id", "g1").put("group_name", "研发").put("expires_at", 1_800_000_000_000L))
+                    .put(JSONObject().put("group_id", "g2").put("group_name", "办公网").put("expires_at", JSONObject.NULL)))
+            }
+        }
+        val groups = api.accessGroups()!!
+        assertEquals(listOf("研发", "办公网"), groups.map { it.name })
+        assertEquals(listOf(1_800_000_000_000L, null), groups.map { it.expiresAt })
+        assertEquals(listOf("/auth/me/groups", "/auth/refresh", "/auth/me/groups"), calls)
+        assertEquals(0, store.writes)
+        assertEquals("old", api.saved().getString("access"))
     }
     @Test fun failedRefreshClearsSessionAndDoesNotLoop() {
         val store = MemoryStore(); var count = 0

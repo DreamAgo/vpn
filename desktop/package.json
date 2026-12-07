@@ -1,13 +1,13 @@
 {
   "name": "vpn-desktop",
   "private": true,
-  "version": "0.1.53",
+  "version": "0.1.54",
   "type": "module",
   "description": "VPN Client — Tauri 2 menu-bar desktop GUI front-end for vpn-cli",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --experimental-strip-types --test tests/traffic.test.mjs",
+    "test": "node --experimental-strip-types --test tests/traffic.test.mjs tests/access-groups.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -41,3 +41,15 @@ pub struct AssignGroupRequest {
     #[serde(default)]
     pub group_ids: Vec<String>,
 }
+
+/// 当前登录用户可见的权限组(GET /api/v1/auth/me/groups)。
+///
+/// `expires_at` 为 Unix 毫秒的独占截止时间;`None` 表示管理员手工分配、长期有效。
+/// 审批授权同组取最晚期限,已到期的授权也会返回,便于客户端提示"已到期"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyAccessGroupDto {
+    pub group_id: String,
+    pub group_name: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}

@@ -6,7 +6,7 @@
 
 use ipnet::Ipv4Net;
 use uuid::Uuid;
-use vpn_api_types::group::UserGroupDto;
+use vpn_api_types::group::{MyAccessGroupDto, UserGroupDto};
 use vpn_core::{AppError, Result};
 
 use crate::repositories::{
@@ -112,6 +112,21 @@ impl UserGroupService {
             return Err(AppError::ResourceNotFound(format!("用户组不存在: {id}")));
         }
         Ok(())
+    }
+
+    /// 当前用户的权限组与到期时间(人工分配为长期有效)。
+    pub async fn access_groups_for_user(&self, user_id: &str) -> Result<Vec<MyAccessGroupDto>> {
+        Ok(self
+            .group_repo
+            .access_groups_for_user(user_id)
+            .await?
+            .into_iter()
+            .map(|(group_id, group_name, expires_at)| MyAccessGroupDto {
+                group_id,
+                group_name,
+                expires_at,
+            })
+            .collect())
     }
 
     /// 删除某用户的全部组关联（用户被删除时联动清理，避免悬挂成员行）。

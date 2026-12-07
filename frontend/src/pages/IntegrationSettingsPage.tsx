@@ -234,7 +234,7 @@ export function IntegrationSettingsPage() {
           <Form.Item name="appId" label="App ID"><Input autoComplete="off" /></Form.Item>
           <Form.Item
             name="redirectUri"
-            label="HTTPS 回调地址"
+            label="HTTP/HTTPS 回调地址"
             help="路径必须为 /api/v1/auth/feishu/callback，不允许 query、fragment 或 URL 凭证。"
           >
             <Input placeholder="https://vpn.example.com/api/v1/auth/feishu/callback" />

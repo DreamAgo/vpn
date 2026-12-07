@@ -30,7 +30,7 @@ use tracing::Instrument;
 use tun::AbstractDevice;
 use vpn_api_types::peer::{ClientDnsSettings, ObfsMode};
 use vpn_api_types::system::{obfs_transport_safe_mtu, NetworkMtuMode, NetworkSettings};
-use vpn_obfs::{Codec, Direction, Mode, ReplayCache};
+use vpn_obfs::{ClockOffset, Codec, Direction, Mode, ReplayCache};
 use zeroize::Zeroizing;
 
 use crate::daemon::{RoutePolicy, SharedState, TunnelTransport};
@@ -386,7 +386,7 @@ struct ObfsRuntime {
     replay: ReplayCache,
 }
 
-fn build_obfs_runtime(transport: &TunnelTransport) -> CliResult<ObfsRuntime> {
+fn build_obfs_runtime(transport: &TunnelTransport, clock: &ClockOffset) -> CliResult<ObfsRuntime> {
     let psk = Zeroizing::new(
         base64::engine::general_purpose::STANDARD
             .decode(transport.psk.trim())
@@ -402,13 +402,12 @@ fn build_obfs_runtime(transport: &TunnelTransport) -> CliResult<ObfsRuntime> {
         ObfsMode::ParanoidV1 => Mode::ParanoidV1,
     };
     let max_datagram = usize::from(transport.path_mtu - IP_UDP_OVERHEAD);
-    // 两个方向用同一校正：发出的握手按服务端时间打戳，收到的按服务端时间校验。
     let encoder = Codec::new(&psk, mode, Direction::ClientToServer, max_datagram)
         .map_err(|error| CliError::Invalid(error.to_string()))?
-        .with_clock_offset(transport.clock_offset.clone());
+        .with_clock(clock.clone());
     let decoder = Codec::new(&psk, mode, Direction::ServerToClient, max_datagram)
         .map_err(|error| CliError::Invalid(error.to_string()))?
-        .with_clock_offset(transport.clock_offset.clone());
+        .with_clock(clock.clone());
     Ok(ObfsRuntime {
         encoder,
         decoder,
@@ -596,6 +595,8 @@ impl UserspaceTunnel {
         // 实时路由更新：心跳推送允许网段与排除规则，转发循环据此增量
         // 增删本地路由；None 时不支持热更新。
         routes_rx: Option<watch::Receiver<RoutePolicy>>,
+        // 服务端时钟偏差：混淆握手时间戳按服务端时间生成和校验，容忍本机时钟不准。
+        clock: ClockOffset,
     ) -> CliResult<tokio::task::JoinHandle<CliResult<()>>> {
         let bring_up_started = std::time::Instant::now();
         tracing::info!(
@@ -603,7 +604,9 @@ impl UserspaceTunnel {
             result = "started",
             "初始化用户态 WireGuard 引擎"
         );
-        let obfs = transport.map(build_obfs_runtime).transpose()?;
+        let obfs = transport
+            .map(|transport| build_obfs_runtime(transport, &clock))
+            .transpose()?;
         let mtu = tunnel_mtu(transport, network_settings)?;
         tracing::info!(stage = "obfs_client", result = "configured", transport_mode = ?transport.map(|value| value.mode), mtu_mode = ?network_settings.mode, default_mtu = network_settings.default_mtu, min_mtu = network_settings.min_mtu, max_mtu = network_settings.max_mtu, mtu, "客户端数据面传输已配置");
         // 1) boringtun 状态机：本地私钥 + 服务端公钥。
@@ -1805,11 +1808,10 @@ mod tests {
             mode: ObfsMode::ParanoidV1,
             psk: Zeroizing::new(base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
             path_mtu: 1500,
-            clock_offset: Default::default(),
         };
         let fixed = NetworkSettings::default();
         assert_eq!(tunnel_mtu(Some(&transport), &fixed).unwrap(), 1360);
-        assert!(build_obfs_runtime(&transport).is_ok());
+        assert!(build_obfs_runtime(&transport, &ClockOffset::new()).is_ok());
         let automatic = NetworkSettings {
             mode: NetworkMtuMode::Auto,
             ..fixed

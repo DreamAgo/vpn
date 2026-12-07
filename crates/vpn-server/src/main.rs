@@ -65,6 +65,10 @@ async fn run(
     let mut config = ServerConfig::from_env().context("加载配置失败")?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "vpn-server starting");
 
+    if !config.enable_https {
+        tracing::warn!("HTTP 控制面会明文传输密码、令牌及 PSK，仅限可信网络");
+    }
+
     // 启动校验
     startup::validate(&config)?;
 
@@ -135,7 +139,7 @@ async fn run(
         let addr: std::net::SocketAddr = config.bind_addr.parse()?;
         anyhow::ensure!(
             addr.ip().is_loopback(),
-            "集群控制面 HTTP 必须绑定回环地址，请通过 HTTPS 反向代理提供 API"
+            "集群控制面 HTTP 必须绑定回环地址，请通过反向代理提供 API"
         );
         let forwarding = tokio::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").await?;
         anyhow::ensure!(
