@@ -255,6 +255,7 @@ pub fn run() {
             commands::feishu_login,
             commands::logout,
             commands::change_password,
+            commands::my_access_groups,
             commands::is_logged_in,
             commands::saved_server,
             commands::saved_username,

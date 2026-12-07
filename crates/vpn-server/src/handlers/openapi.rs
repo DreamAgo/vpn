@@ -177,6 +177,14 @@ pub async fn openapi_json() -> Json<Value> {
                     "responses": { "200": { "$ref": "#/components/responses/Envelope" } }
                 }
             },
+            "/api/v1/auth/me/groups": {
+                "get": {
+                    "tags": ["Auth"],
+                    "summary": "查询当前用户的权限组及到期时间(expires_at 为空表示长期有效)",
+                    "security": [{"bearerAuth": []}],
+                    "responses": { "200": { "$ref": "#/components/responses/Envelope" } }
+                }
+            },
             "/api/v1/admin/system/restart": {
                 "post": {
                     "summary": "管理员重启服务端并应用已保存配置",

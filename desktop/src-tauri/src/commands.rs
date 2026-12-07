@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tauri::Manager;
 use vpn_api_types::auth::FeishuAuthPollStatus;
+use vpn_api_types::group::MyAccessGroupDto;
 use vpn_cli::api::ApiClient;
 use vpn_cli::cli::{run_login, run_logout};
 use vpn_cli::config::CredentialRepo;
@@ -307,6 +308,24 @@ pub async fn change_password(current_password: String, new_password: String) -> 
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 当前登录用户的权限组及到期时间。服务端过旧(无该端点)时返回 `None`,前端隐藏该区块。
+#[tauri::command]
+pub async fn my_access_groups() -> Result<Option<Vec<MyAccessGroupDto>>, String> {
+    let repo = repo()?;
+    let server = repo
+        .server_url()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未登录".to_string())?;
+    let refresh = repo
+        .refresh_token()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未登录".to_string())?;
+    let api = ApiClient::new(&server).map_err(|e| e.to_string())?;
+    api.set_refresh_token(refresh);
+    api.refresh().await.map_err(|e| e.to_string())?;
+    api.my_groups().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]

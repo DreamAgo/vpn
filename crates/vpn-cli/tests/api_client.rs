@@ -4,6 +4,7 @@
 
 use vpn_api_types::{
     auth::{FeishuAuthPollResponse, FeishuAuthPollStatus, LoginResponse, RefreshResponse},
+    group::MyAccessGroupDto,
     peer::{PeerRegisterRequest, PeerRegisterResponse},
     ApiResponse,
 };
@@ -543,4 +544,62 @@ async fn http_identity_is_sent_but_cross_origin_redirects_never_receive_credenti
         .await;
     assert!(client.login("alice", "private-password").await.is_err());
     assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+async fn logged_in_client(server: &MockServer) -> ApiClient {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok_envelope(LoginResponse {
+                access_token: "atk".into(),
+                refresh_token: "rtk".into(),
+                access_expires_in: 900,
+                must_change_password: false,
+            })),
+        )
+        .mount(server)
+        .await;
+    let client = ApiClient::new(server.uri()).unwrap();
+    client.login("alice", "pw").await.unwrap();
+    client
+}
+
+#[tokio::test]
+async fn my_groups_returns_expiry_per_group() {
+    let server = MockServer::start().await;
+    let groups = vec![
+        MyAccessGroupDto {
+            group_id: "g1".into(),
+            group_name: "研发".into(),
+            expires_at: Some(1_800_000_000_000),
+        },
+        MyAccessGroupDto {
+            group_id: "g2".into(),
+            group_name: "运维".into(),
+            expires_at: None,
+        },
+    ];
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/me/groups"))
+        .and(header("authorization", "Bearer atk"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_envelope(groups.clone())))
+        .mount(&server)
+        .await;
+    let client = logged_in_client(&server).await;
+    assert_eq!(client.my_groups().await.unwrap(), Some(groups));
+}
+
+#[tokio::test]
+async fn my_groups_is_none_on_servers_without_the_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/me/groups"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("<!doctype html><html></html>", "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let client = logged_in_client(&server).await;
+    assert_eq!(client.my_groups().await.unwrap(), None);
 }

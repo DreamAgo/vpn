@@ -14,6 +14,7 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import { Update, type DownloadEvent } from "@tauri-apps/plugin-updater";
+import type { AccessGroup } from "./accessGroups";
 
 export type ConnState =
   | "disconnected"
@@ -188,6 +189,19 @@ export function changePassword(
 ): Promise<void> {
   if (!isTauriRuntime()) return Promise.resolve();
   return invoke<void>("change_password", { currentPassword, newPassword });
+}
+
+// 当前用户的权限组及到期时间;服务端过旧(不支持该接口)时返回 null。
+export function myAccessGroups(): Promise<AccessGroup[] | null> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return Promise.resolve([
+      { group_id: "preview-ops", group_name: "运维网段", expires_at: now + 5 * 86_400_000 },
+      { group_id: "preview-dev", group_name: "研发网段", expires_at: now + 40 * 86_400_000 },
+      { group_id: "preview-base", group_name: "办公网", expires_at: null },
+    ]);
+  }
+  return invoke<AccessGroup[] | null>("my_access_groups");
 }
 
 export function isLoggedIn(): Promise<boolean> {

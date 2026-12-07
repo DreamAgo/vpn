@@ -25,6 +25,7 @@ use vpn_api_types::{
         FeishuAuthPollResponse, FeishuAuthPollStatus, FeishuAuthStartResponse, LoginRequest,
         LoginResponse, LogoutRequest, RefreshRequest, RefreshResponse,
     },
+    group::MyAccessGroupDto,
     peer::{
         PeerHeartbeatRequest, PeerHeartbeatResponse, PeerRegisterRequest, PeerRegisterResponse,
     },
@@ -445,6 +446,34 @@ impl ApiClient {
             return Ok(resp.error_for_status()?.text().await?);
         }
         Ok(resp.error_for_status()?.text().await?)
+    }
+
+    /// 当前用户的权限组及到期时间。旧服务端没有该端点(404 或回落到内嵌 SPA 的 HTML)
+    /// 时返回 `None`,调用方应隐藏该信息而不是报错。
+    pub async fn my_groups(&self) -> CliResult<Option<Vec<MyAccessGroupDto>>> {
+        const PATH: &str = "/api/v1/auth/me/groups";
+        let access = self.fresh_access().await?;
+        let do_req = |token: String| self.http.get(self.url(PATH)).bearer_auth(token).send();
+        let mut resp = do_req(access.clone()).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.refresh_after_rejection(&access).await?;
+            resp = do_req(self.require_access()?).await?;
+        }
+        let html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/html")
+            });
+        if resp.status() == reqwest::StatusCode::NOT_FOUND || html {
+            return Ok(None);
+        }
+        let text = resp.text().await?;
+        parse_and_unwrap(&text).map(Some)
     }
 
     // === 内部 HTTP 辅助 ===

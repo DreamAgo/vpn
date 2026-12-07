@@ -119,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/auth/change-password",
                 post(handlers::auth::change_password),
             )
+            .route("/api/v1/auth/me/groups", get(handlers::auth::my_groups))
             .route(
                 "/api/v1/admin/system/info",
                 get(handlers::system::system_info),
