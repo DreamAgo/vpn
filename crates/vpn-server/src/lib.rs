@@ -11,6 +11,7 @@ pub mod config;
 pub mod dns_service;
 pub mod error;
 pub mod handlers;
+pub mod log_time;
 pub mod middleware;
 pub mod ratelimit;
 pub mod repositories;
