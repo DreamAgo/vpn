@@ -95,7 +95,7 @@ impl GatewayRetry {
 
     pub fn apply_reconnect(&mut self, reason: &GatewayReconnect) {
         match reason {
-            GatewayReconnect::HandshakeFailed(gateway) => self.record_failure(gateway),
+            GatewayReconnect::HandshakeFailed { gateway, .. } => self.record_failure(gateway),
             GatewayReconnect::QualityImproved(movement) => {
                 self.preferred = Some(movement.clone());
                 self.quality_resume_at = Some(Instant::now() + QUALITY_COOLDOWN);
@@ -437,13 +437,29 @@ pub struct GatewayQualityMove {
 pub enum GatewayReconnect {
     SelectionChanged,
     QualityImproved(GatewayQualityMove),
-    HandshakeFailed(GatewayChoice),
+    /// `established`: the tunnel completed a handshake before failing. A tunnel that
+    /// never did is retried with backoff instead of being rebuilt in a tight loop.
+    HandshakeFailed {
+        gateway: GatewayChoice,
+        established: bool,
+    },
 }
 
 impl GatewayReconnect {
+    /// The replacement tunnel never completed a WireGuard handshake.
+    pub fn never_established(&self) -> bool {
+        matches!(
+            self,
+            Self::HandshakeFailed {
+                established: false,
+                ..
+            }
+        )
+    }
+
     pub fn failed_gateway(&self) -> Option<&GatewayChoice> {
         match self {
-            Self::HandshakeFailed(gateway) => Some(gateway),
+            Self::HandshakeFailed { gateway, .. } => Some(gateway),
             Self::SelectionChanged | Self::QualityImproved(_) => None,
         }
     }
@@ -504,7 +520,10 @@ pub async fn monitor(
                 INITIAL_HANDSHAKE_LIMIT
             };
             if control_healthy && unhealthy_since.elapsed() >= limit {
-                return Some(GatewayReconnect::HandshakeFailed(gateway));
+                return Some(GatewayReconnect::HandshakeFailed {
+                    gateway,
+                    established: handshaken,
+                });
             }
         }
         if !data_healthy {
