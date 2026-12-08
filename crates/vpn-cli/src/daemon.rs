@@ -854,9 +854,12 @@ pub async fn run(config: DaemonConfig) -> CliResult<()> {
         .await
         .map_err(|error| CliError::Cleanup(format!("启动时清理 DNS 失败：{error}")))?;
     let state = SharedState::new();
-    let api = Arc::new(
-        ApiClient::new(&config.server_url)?.with_device_key(config.device_identity.device_key())?,
-    );
+    let mut api =
+        ApiClient::new(&config.server_url)?.with_device_key(config.device_identity.device_key())?;
+    if let Some(store) = &config.control_store {
+        api = api.with_control_store(store.0.clone());
+    }
+    let api = Arc::new(api);
     if let Some(rt) = &config.refresh_token {
         api.set_refresh_token(rt.clone());
     } else {

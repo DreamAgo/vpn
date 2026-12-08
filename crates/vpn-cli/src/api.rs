@@ -13,7 +13,7 @@
 //! 网络层用 `wiremock` 做端到端验证（见 tests/）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderValue;
@@ -82,9 +82,32 @@ pub struct Tokens {
     pub access_refresh_at: Option<Instant>,
 }
 
+/// Comma-separated control origins advertised by active/standby controllers.
+pub const CONTROL_URLS_HEADER: &str = "x-vpn-control-urls";
+/// Generation of the controller that answered; a lower one is a stale primary.
+pub const CONTROLLER_EPOCH_HEADER: &str = "x-vpn-controller-epoch";
+const MAX_CONTROL_ORIGINS: usize = 8;
+
+/// Persists the control origins a server advertised, so a restarted client
+/// can still reach a promoted standby while the configured origin is down.
+pub trait ControlUrlStore: Send + Sync {
+    fn load(&self, server: &str) -> Vec<String>;
+    fn save(&self, server: &str, urls: &[String]);
+}
+
+/// The configured origin first, then origins learned from the server.
+#[derive(Debug, Default)]
+struct Controls {
+    origins: Vec<String>,
+    active: usize,
+    epoch: Option<u64>,
+}
+
 /// HTTP API 客户端。
 pub struct ApiClient {
     base_url: String,
+    controls: Mutex<Controls>,
+    control_store: Option<Arc<dyn ControlUrlStore>>,
     http: reqwest::Client,
     tokens: Mutex<Tokens>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -176,8 +199,14 @@ impl ApiClient {
 
     /// 以给定 reqwest client 构造（便于注入超时配置 / 测试）。
     pub fn with_http(base_url: impl Into<String>, http: reqwest::Client) -> Self {
+        let base_url = normalize_base_url(base_url.into());
         Self {
-            base_url: normalize_base_url(base_url.into()),
+            controls: Mutex::new(Controls {
+                origins: vec![base_url.clone()],
+                ..Controls::default()
+            }),
+            control_store: None,
+            base_url,
             http,
             tokens: Mutex::new(Tokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -228,8 +257,147 @@ impl ApiClient {
         self.tokens.lock().unwrap().access_token.clone()
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+    /// Restore and keep persisting the control origins learned for this server.
+    pub fn with_control_store(mut self, store: Arc<dyn ControlUrlStore>) -> Self {
+        let saved = store.load(&self.base_url);
+        self.merge_origins(&saved, false);
+        self.control_store = Some(store);
+        self
+    }
+
+    /// Seed control origins learned earlier (for example by another process).
+    pub fn with_control_origins(self, origins: &[String]) -> Self {
+        self.merge_origins(origins, false);
+        self
+    }
+
+    /// Every control origin this client may use, the configured one first.
+    pub fn control_origins(&self) -> Vec<String> {
+        self.controls.lock().unwrap().origins.clone()
+    }
+
+    /// The origin that answered last.
+    pub fn active_origin(&self) -> String {
+        let controls = self.controls.lock().unwrap();
+        controls.origins[controls.active].clone()
+    }
+
+    /// Accept only origins with the configured scheme (no HTTPS→HTTP downgrade).
+    fn learned_origin(&self, raw: &str) -> Option<String> {
+        let origin = normalize_base_url(raw.trim().to_owned());
+        let https = self.base_url.starts_with("https://");
+        (validate_control_origin(&origin).is_ok()
+            && reqwest::Url::parse(&origin).is_ok_and(|url| url.path() == "/")
+            && (!https || origin.starts_with("https://")))
+        .then_some(origin)
+    }
+
+    /// Returns true when the stored list changed.
+    fn merge_origins(&self, advertised: &[String], persist: bool) -> bool {
+        let learned: Vec<String> = advertised
+            .iter()
+            .filter_map(|raw| self.learned_origin(raw))
+            .collect();
+        let changed = {
+            let mut controls = self.controls.lock().unwrap();
+            let active = controls.origins[controls.active].clone();
+            let mut origins = vec![self.base_url.clone()];
+            for origin in learned {
+                if origins.len() < MAX_CONTROL_ORIGINS && !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+            if origins == controls.origins {
+                false
+            } else {
+                controls.active = origins.iter().position(|o| *o == active).unwrap_or(0);
+                controls.origins = origins;
+                true
+            }
+        };
+        if changed && persist {
+            if let Some(store) = &self.control_store {
+                let origins = self.control_origins();
+                store.save(&self.base_url, &origins[1..]);
+            }
+        }
+        changed
+    }
+
+    fn response_epoch(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        headers
+            .get(CONTROLLER_EPOCH_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// Send to the last working origin; on connection failure, a gateway
+    /// error from the ingress, or a stale controller, try the other origins.
+    /// All origins are trusted equally: they were configured by the user or
+    /// advertised by that server over the same authenticated channel.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> CliResult<reqwest::Response> {
+        let (origins, start) = {
+            let controls = self.controls.lock().unwrap();
+            (controls.origins.clone(), controls.active)
+        };
+        let mut unavailable: Option<reqwest::Response> = None;
+        let mut failure: Option<CliError> = None;
+        for step in 0..origins.len() {
+            let index = (start + step) % origins.len();
+            match build(&origins[index]).send().await {
+                Ok(response) => {
+                    let epoch = Self::response_epoch(response.headers());
+                    let stale = {
+                        let controls = self.controls.lock().unwrap();
+                        matches!((controls.epoch, epoch), (Some(seen), Some(got)) if got < seen)
+                    };
+                    if stale {
+                        failure.get_or_insert(CliError::Other("控制面代际过旧，已忽略".into()));
+                        continue;
+                    }
+                    if matches!(response.status().as_u16(), 502..=504) {
+                        unavailable.get_or_insert(response);
+                        continue;
+                    }
+                    {
+                        let mut controls = self.controls.lock().unwrap();
+                        if index < controls.origins.len()
+                            && controls.origins[index] == origins[index]
+                        {
+                            controls.active = index;
+                        }
+                        if epoch.is_some() {
+                            controls.epoch = epoch.max(controls.epoch);
+                        }
+                    }
+                    if index != start {
+                        tracing::warn!(from = %origins[start], to = %origins[index], "控制面地址已切换");
+                    }
+                    if let Some(advertised) = response
+                        .headers()
+                        .get(CONTROL_URLS_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        let advertised: Vec<String> =
+                            advertised.split(',').map(str::to_owned).collect();
+                        self.merge_origins(&advertised, true);
+                    }
+                    return Ok(response);
+                }
+                Err(error) if error.is_connect() || error.is_timeout() => {
+                    failure.get_or_insert(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match (unavailable, failure) {
+            (Some(response), _) => Ok(response),
+            (None, Some(error)) => Err(error),
+            (None, None) => Err(CliError::Other("没有可用的控制面地址".into())),
+        }
     }
 
     // === 认证 ===
@@ -253,9 +421,7 @@ impl ApiClient {
 
     pub async fn feishu_config(&self) -> CliResult<FeishuAuthConfigResponse> {
         let resp = self
-            .http
-            .get(self.url("/api/v1/auth/feishu/config"))
-            .send()
+            .send(|origin| self.http.get(format!("{origin}/api/v1/auth/feishu/config")))
             .await?;
         parse_and_unwrap(&resp.text().await?)
     }
@@ -443,16 +609,18 @@ impl ApiClient {
     pub async fn download_config(&self) -> CliResult<String> {
         let access = self.fresh_access().await?;
         let do_req = |token: String| {
-            self.http
-                .get(self.url("/api/v1/peers/me/config"))
-                .bearer_auth(token)
+            self.send(move |origin| {
+                self.http
+                    .get(format!("{origin}/api/v1/peers/me/config"))
+                    .bearer_auth(&token)
+            })
         };
-        let resp = do_req(access.clone()).send().await?;
+        let resp = do_req(access.clone()).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             // 刷新后重试一次，并复用并发请求已经刷新出的 token。
             self.refresh_after_rejection(&access).await?;
             let access = self.require_access()?;
-            let resp = do_req(access).send().await?;
+            let resp = do_req(access).await?;
             return Ok(resp.error_for_status()?.text().await?);
         }
         Ok(resp.error_for_status()?.text().await?)
@@ -463,7 +631,9 @@ impl ApiClient {
     pub async fn my_groups(&self) -> CliResult<Option<Vec<MyAccessGroupDto>>> {
         const PATH: &str = "/api/v1/auth/me/groups";
         let access = self.fresh_access().await?;
-        let do_req = |token: String| self.http.get(self.url(PATH)).bearer_auth(token).send();
+        let do_req = |token: String| {
+            self.send(move |origin| self.http.get(format!("{origin}{PATH}")).bearer_auth(&token))
+        };
         let mut resp = do_req(access.clone()).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.refresh_after_rejection(&access).await?;
@@ -560,7 +730,9 @@ impl ApiClient {
         body: &B,
     ) -> CliResult<T> {
         let sent_ms = unix_ms();
-        let resp = self.http.post(self.url(path)).json(body).send().await?;
+        let resp = self
+            .send(|origin| self.http.post(format!("{origin}{path}")).json(body))
+            .await?;
         self.observe_server_clock(sent_ms, resp.headers());
         let text = resp.text().await?;
         parse_and_unwrap(&text)
@@ -592,20 +764,24 @@ impl ApiClient {
     ) -> CliResult<T> {
         let peer_request = path.starts_with("/api/v1/cluster/")
             || matches!(path, "/api/v1/peers/register" | "/api/v1/peers/heartbeat");
-        let mut request = self
-            .http
-            .post(self.url(path))
-            .bearer_auth(access)
-            .json(body);
-        if peer_request {
-            if let Some(key) = &self.device_key {
-                request = request
-                    .header("X-Vpn-Device-Key", key.clone())
-                    .timeout(Duration::from_secs(10));
-            }
-        }
         let sent_ms = unix_ms();
-        let resp = request.send().await?;
+        let resp = self
+            .send(|origin| {
+                let mut request = self
+                    .http
+                    .post(format!("{origin}{path}"))
+                    .bearer_auth(access)
+                    .json(body);
+                if peer_request {
+                    if let Some(key) = &self.device_key {
+                        request = request
+                            .header("X-Vpn-Device-Key", key.clone())
+                            .timeout(Duration::from_secs(10));
+                    }
+                }
+                request
+            })
+            .await?;
         self.observe_server_clock(sent_ms, resp.headers());
         let status = resp.status();
         let legacy_spa = status.is_success()

@@ -196,3 +196,7 @@ docker compose -f docker-compose.gateway.yml logs -f
 退役网关前，若该网关为默认，先在管理后台改为另一台就绪的默认网关。停止退役网关的进程，并在控制面关闭其专用 WireGuard 互联接口，再从网关目录移除该条目并重启。恢复单机部署时，先停止全部额外网关并拆除控制面的专用互联接口，再取消 `VPN_CLUSTER_GATEWAYS_FILE` 并重启。服务端会清理集群转发规则和租约，沿用原数据库中的设备和 VPN IP。
 
 网关代理的 `VPN_GATEWAY_CONTROL_URL` 同样允许显式 HTTP 源地址；令牌将明文传输。其重定向仍被禁用，控制面仍绑定回环地址，飞书平台 API 与 GitHub 上游连接继续使用 HTTPS。
+
+## 控制器主备
+
+控制器本身可配置一台备机：控制面 SQLite 经 Litestream 复制到备机，原主故障时在备机执行一次 `controller-promote.sh` 接管，客户端和网关代理自动切换到新地址。配置、切换流程和限制见 [controller-standby.md](controller-standby.md)。不设置 `VPN_CONTROLLER_NODE_ID` 时行为不变。

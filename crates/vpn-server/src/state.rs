@@ -18,6 +18,8 @@ use crate::services::{
 pub struct AppState {
     pub clock: Arc<dyn Clock>,
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
+    /// Present when running as an active/standby controller.
+    pub controller: Option<Arc<crate::controller_ha::Controller>>,
     pub traffic: Option<Arc<crate::services::traffic_service::TrafficService>>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
     pub restart_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -47,6 +49,7 @@ impl AppState {
         Self {
             clock: Arc::new(SystemClock),
             cluster: None,
+            controller: None,
             traffic: None,
             trusted_proxies: Vec::new(),
             restart_tx: None,

@@ -1,0 +1,16 @@
+# 活动控制器上的 Litestream 配置：把控制面 SQLite 持续复制到备用控制器。
+# 安装 Litestream v0.3.x 后放到 /etc/litestream.yml，执行 systemctl enable --now litestream。
+# 复制经 SFTP 写入备机目录，不需要对象存储或其他外部组件。
+dbs:
+  - path: /var/lib/vpn-server/vpn.db
+    replicas:
+      - type: sftp
+        host: standby.example.internal:22
+        user: litestream
+        key-path: /etc/litestream/id_ed25519
+        path: /var/lib/vpn-replica/vpn.db
+        # 最多丢失约 1 秒内的写入（RPO）。
+        sync-interval: 1s
+        # 保留 72 小时快照与 WAL，便于回溯到故障前的时间点。
+        retention: 72h
+        snapshot-interval: 6h

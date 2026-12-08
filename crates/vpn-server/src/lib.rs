@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod cluster_gateway;
 mod cluster_transit;
 pub mod config;
+pub mod controller_ha;
 pub mod dns_service;
 pub mod error;
 pub mod handlers;

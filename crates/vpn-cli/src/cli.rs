@@ -154,6 +154,8 @@ pub async fn run_login(
     let api = crate::api::ApiClient::new(server)?;
     let resp = api.login(&username, &password).await?;
     repo.save_login(server, &resp.refresh_token, Some(&username))?;
+    let origins = api.control_origins();
+    crate::api::ControlUrlStore::save(repo, &origins[0], &origins[1..]);
 
     let mut msg = format!("登录成功，凭证已保存（服务端 {server}）。");
     if resp.must_change_password {

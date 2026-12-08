@@ -41,6 +41,15 @@ fn main() -> anyhow::Result<()> {
     if std::env::var("VPN_GATEWAY_MODE").as_deref() == Ok("agent") {
         return runtime.block_on(vpn_server::cluster_gateway::run_from_env());
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("promote") {
+        let force = match &args[1..] {
+            [] => false,
+            [flag] if flag == "--force" => true,
+            _ => anyhow::bail!("用法：vpn-server promote [--force]"),
+        };
+        return runtime.block_on(promote(force));
+    }
     let (restart_tx, restart_rx) = tokio::sync::watch::channel(false);
     runtime.block_on(run(restart_tx, restart_rx.clone()))?;
     // 先销毁运行时，释放监听端口、数据库连接和所有后台任务，再替换进程。
@@ -55,6 +64,39 @@ fn main() -> anyhow::Result<()> {
             return Err(error).context("重新启动服务端失败");
         }
     }
+    Ok(())
+}
+
+/// Turn this standby (restored from the replica) into the active controller.
+async fn promote(force: bool) -> anyhow::Result<()> {
+    use vpn_server::controller_ha;
+    let config =
+        controller_ha::HaConfig::from_env()?.context("promote 需要设置 VPN_CONTROLLER_NODE_ID")?;
+    let database_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://./dev.db?mode=rwc".to_string());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .with_context(|| format!("连接数据库 {database_url} 失败"))?;
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .context("数据库 migration 失败")?;
+    let previous = controller_ha::load(&pool).await?;
+    let record =
+        controller_ha::promote(&pool, &config, &controller_ha::HttpPeers::new()?, force).await?;
+    pool.close().await;
+    tracing::warn!(
+        node = %record.node_id,
+        epoch = record.epoch,
+        previous = ?previous.map(|record| (record.node_id, record.epoch)),
+        "本机已提升为活动控制器，可以启动服务"
+    );
+    println!(
+        "已提升：活动控制器 {}，代际 {}",
+        record.node_id, record.epoch
+    );
     Ok(())
 }
 
@@ -85,6 +127,27 @@ async fn run(
         .await
         .context("数据库 migration 失败")?;
     tracing::info!("数据库 migration 完成");
+
+    // Fence before anything else touches the replicated database.
+    let controller = match vpn_server::controller_ha::HaConfig::from_env()? {
+        Some(ha) => {
+            let probe = vpn_server::controller_ha::HttpPeers::new()?;
+            let record = match vpn_server::controller_ha::claim(&pool, &ha, &probe).await {
+                Ok(record) => record,
+                Err(error) => {
+                    // 75 = 非活动控制器；systemd 单元以 RestartPreventExitStatus=75 停止重启。
+                    tracing::error!(error = %format!("{error:#}"), "控制器未取得活动身份，退出");
+                    std::process::exit(vpn_server::controller_ha::EXIT_NOT_ACTIVE);
+                }
+            };
+            tracing::info!(node = %record.node_id, epoch = record.epoch, "控制器以活动身份启动");
+            vpn_server::controller_ha::spawn_watch(ha.clone(), record.clone());
+            Some(Arc::new(vpn_server::controller_ha::Controller::new(
+                ha, record,
+            )))
+        }
+        None => None,
+    };
 
     let peer_repo = SqlitePeerRepository::new(pool.clone());
     let config_repo = SqliteSystemConfigRepository::new(pool.clone());
@@ -117,7 +180,8 @@ async fn run(
         .await
         .context("初始化网络参数失败")?,
     );
-    let applied_network = network_settings_service.applied().clone();
+    let mut applied_network = network_settings_service.applied().clone();
+    vpn_server::controller_ha::apply_node_overrides(&mut applied_network)?;
     let cluster_config = vpn_server::cluster::ClusterConfig::from_env()?;
     let transit_interfaces: Vec<_> = cluster_config
         .iter()
@@ -348,6 +412,9 @@ async fn run(
             transit,
         )
         .await?;
+        if let Some(controller) = &controller {
+            service.set_controller_epoch(controller.record.epoch);
+        }
         service.clone().spawn();
         tokio::spawn(async move {
             if let Err(error) = vpn_server::cluster_gateway::run_probe(socket, None).await {
@@ -470,6 +537,7 @@ async fn run(
         .with_notification_service(notification_service)
         .with_db_pool(pool.clone());
     state.cluster = cluster;
+    state.controller = controller;
     state.traffic = Some(traffic);
     if let Some(service) = network_acl_service {
         state = state.with_network_acl_service(service);

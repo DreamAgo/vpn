@@ -58,7 +58,10 @@ async fn run() -> CliResult<()> {
                     .map_err(|e| vpn_cli::error::CliError::Other(format!("{e:#}")))?;
             }
             DaemonAction::Run => {
-                let config = cli::build_daemon_config(&repo)?;
+                let mut config = cli::build_daemon_config(&repo)?;
+                config.control_store = Some(vpn_cli::config::ControlStoreHandle(
+                    std::sync::Arc::new(credential_repo()),
+                ));
                 tracing::info!(server = %config.server_url, "daemon 启动");
                 daemon::run(config).await?;
             }

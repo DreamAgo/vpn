@@ -421,6 +421,7 @@ async fn handle_request(request: HelperRequest, manager: Arc<VpnManager>) -> Hel
             refresh_token,
             device_name,
             device_identity,
+            control_urls,
         } => {
             let Ok(_connect_guard) = CONNECT_GUARD.try_lock() else {
                 return HelperResponse::Error {
@@ -447,6 +448,7 @@ async fn handle_request(request: HelperRequest, manager: Arc<VpnManager>) -> Hel
                     refresh_token,
                     device_name,
                     device_identity,
+                    crate::manager::ControlOrigins::Seed(control_urls),
                 ),
             )
             .await
@@ -729,6 +731,7 @@ pub async fn connect() -> Result<(), String> {
     let device_identity = repo
         .device_identity(&server_url)
         .map_err(|error| error.to_string())?;
+    let control_urls = vpn_cli::api::ControlUrlStore::load(&repo, &server_url);
     ensure_ready().await?;
     response_result(
         request(&HelperRequest::Connect {
@@ -736,6 +739,7 @@ pub async fn connect() -> Result<(), String> {
             refresh_token,
             device_name: default_device_name(),
             device_identity: Some(device_identity),
+            control_urls,
         })
         .await?,
     )

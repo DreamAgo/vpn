@@ -180,4 +180,25 @@ class ApiTest {
         assertFalse(worker.isAlive); assertEquals("new-session", store.value.getString("access"))
     }
 
+    @Test fun standbyOriginsKeepSchemeAndLimit() {
+        val server = "https://a.example"
+        assertEquals(listOf("https://b.example:8443"),
+            Api.learnedOrigins(server, listOf(" https://a.example/ ", "http://c.example", "https://b.example:8443", "https://b.example:8443", "ftp://d.example", "https://e.example/path")))
+        assertEquals(listOf("http://c.example", "https://b.example"), Api.learnedOrigins("http://a.example", listOf("http://c.example", "https://b.example")))
+        val many = (1..20).map { "https://n$it.example" }
+        assertEquals(Api.MAX_CONTROL_ORIGINS - 1, Api.learnedOrigins(server, many).size)
+    }
+    @Test fun attemptsStartFromLastWorkingOrigin() {
+        val extras = listOf("https://b.example", "https://c.example")
+        assertEquals(listOf("https://a.example", "https://b.example", "https://c.example"), Api.attemptOrder("https://a.example", extras, null))
+        assertEquals(listOf("https://b.example", "https://c.example", "https://a.example"), Api.attemptOrder("https://a.example", extras, "https://b.example"))
+        assertEquals(listOf("https://a.example", "https://b.example", "https://c.example"), Api.attemptOrder("https://a.example", extras, "https://gone.example"))
+    }
+    @Test fun onlyTransportFailuresSwitchOrigin() {
+        assertTrue(Api.shouldFailover(java.net.ConnectException("refused")))
+        assertTrue(Api.shouldFailover(java.net.SocketTimeoutException("timeout")))
+        assertTrue(Api.shouldFailover(java.net.UnknownHostException("dns")))
+        assertFalse(Api.shouldFailover(GatewayPending()))
+        assertFalse(Api.shouldFailover(java.io.IOException("服务器重定向被拒绝")))
+    }
 }

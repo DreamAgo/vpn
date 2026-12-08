@@ -13,7 +13,16 @@ use std::time::Instant;
 
 use tokio::sync::{watch, Mutex};
 use tracing::Instrument;
-use vpn_cli::api::ApiClient;
+use vpn_cli::api::{ApiClient, ControlUrlStore};
+
+/// Where the standby control origins for a connection come from.
+pub enum ControlOrigins {
+    /// Load and keep persisting them (the process owns the credentials).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Store(Arc<dyn ControlUrlStore>),
+    /// In-memory only (the macOS helper receives them with the request).
+    Seed(Vec<String>),
+}
 use vpn_cli::cluster::{self, GatewayReconnect, GatewayRetry};
 #[cfg(not(target_os = "macos"))]
 use vpn_cli::config::{default_device_name, CredentialRepo};
@@ -126,8 +135,15 @@ impl VpnManager {
         let identity = repo
             .device_identity(&server)
             .map_err(|error| error.to_string())?;
-        self.connect_with_credentials(server, refresh, default_device_name(), Some(identity))
-            .await
+        let store: Arc<dyn ControlUrlStore> = Arc::new(repo);
+        self.connect_with_credentials(
+            server,
+            refresh,
+            default_device_name(),
+            Some(identity),
+            ControlOrigins::Store(store),
+        )
+        .await
     }
 
     /// 使用调用方提供的短期会话建立连接；macOS helper 不持久化这些值。
@@ -137,6 +153,7 @@ impl VpnManager {
         refresh: String,
         device: String,
         device_identity: Option<DeviceIdentity>,
+        control: ControlOrigins,
     ) -> Result<(), String> {
         let attempt_id = self
             .attempt_seq
@@ -151,7 +168,14 @@ impl VpnManager {
         let epoch = self.operation_epoch.load(Ordering::Acquire);
         let task = tokio::spawn(
             async move {
-                let mut api = ApiClient::new(&server).map_err(|error| error.to_string())?;
+                let mut api = match control {
+                    ControlOrigins::Store(store) => ApiClient::new(&server)
+                        .map_err(|error| error.to_string())?
+                        .with_control_store(store),
+                    ControlOrigins::Seed(origins) => ApiClient::new(&server)
+                        .map_err(|error| error.to_string())?
+                        .with_control_origins(&origins),
+                };
                 let keypair = if let Some(identity) = device_identity {
                     api = api
                         .with_device_key(identity.device_key())

@@ -7,6 +7,24 @@ use tokio::{net::UdpSocket, sync::watch, time::Instant};
 const PROBE_MAGIC: &[u8] = b"YILIAN01";
 const PROBE_LEN: usize = 24;
 
+/// Never follow a controller older than one already seen: after a standby
+/// promotion the former primary may come back with a stale database.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn accept_controller_epoch(seen: &mut Option<u64>, got: Option<u64>) -> Result<(), String> {
+    match (*seen, got) {
+        (Some(seen), Some(got)) if got < seen => Err(format!(
+            "控制器代际 {got} 早于已见过的 {seen}，忽略过期控制器"
+        )),
+        (Some(seen), None) => Err(format!("控制器未声明代际（已见过 {seen}），忽略过期控制器")),
+        (_, got) => {
+            if got.is_some() {
+                *seen = got.max(*seen);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Echo fixed-size probes without amplification or unbounded source state.
 /// Remote gateways provide a readiness deadline. The local gateway passes None.
 pub async fn run_probe(
@@ -83,7 +101,8 @@ mod linux {
 
     struct Config {
         id: String,
-        sync_url: Url,
+        /// Active controller first; standbys are tried when it fails.
+        sync_urls: Vec<Url>,
         client: Client,
         token: Zeroizing<String>,
         private_key: Zeroizing<String>,
@@ -107,21 +126,34 @@ mod linux {
                     && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                 "VPN_GATEWAY_ID 只能包含字母、数字和短横线，最多 32 字节，不能使用 local"
             );
-            let mut sync_url = Url::parse(&required("VPN_GATEWAY_CONTROL_URL")?)
-                .context("VPN_GATEWAY_CONTROL_URL 格式无效")?;
-            ensure!(
-                matches!(sync_url.scheme(), "http" | "https")
-                    && sync_url.path() == "/"
-                    && sync_url.username().is_empty()
-                    && sync_url.password().is_none()
-                    && sync_url.query().is_none()
-                    && sync_url.fragment().is_none(),
-                "VPN_GATEWAY_CONTROL_URL 必须是 HTTP/HTTPS 源地址"
-            );
-            if sync_url.scheme() == "http" {
-                tracing::warn!("网关控制面使用 HTTP，令牌将明文传输，仅限可信网络");
+            let mut sync_urls = Vec::new();
+            for raw in required("VPN_GATEWAY_CONTROL_URL")?
+                .split(',')
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+            {
+                let mut sync_url = Url::parse(raw).context("VPN_GATEWAY_CONTROL_URL 格式无效")?;
+                ensure!(
+                    matches!(sync_url.scheme(), "http" | "https")
+                        && sync_url.path() == "/"
+                        && sync_url.username().is_empty()
+                        && sync_url.password().is_none()
+                        && sync_url.query().is_none()
+                        && sync_url.fragment().is_none(),
+                    "VPN_GATEWAY_CONTROL_URL 必须是逗号分隔的 HTTP/HTTPS 源地址"
+                );
+                if sync_url.scheme() == "http" {
+                    tracing::warn!("网关控制面使用 HTTP，令牌将明文传输，仅限可信网络");
+                }
+                sync_url.set_path(&format!("/api/v1/cluster/agents/{id}/sync"));
+                if !sync_urls.contains(&sync_url) {
+                    sync_urls.push(sync_url);
+                }
             }
-            sync_url.set_path(&format!("/api/v1/cluster/agents/{id}/sync"));
+            ensure!(
+                (1..=8).contains(&sync_urls.len()),
+                "VPN_GATEWAY_CONTROL_URL 需要 1 至 8 个控制面地址"
+            );
 
             let token = read_secret("VPN_GATEWAY_TOKEN_FILE")?;
             ensure!(
@@ -233,7 +265,7 @@ mod linux {
 
             Ok(Self {
                 id,
-                sync_url,
+                sync_urls,
                 client: http.build()?,
                 token,
                 private_key,
@@ -285,6 +317,8 @@ mod linux {
     struct Snapshot {
         epoch: String,
         peers: Vec<PeerLease>,
+        #[serde(default)]
+        controller_epoch: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -374,14 +408,28 @@ mod linux {
         }
     }
 
+    /// Controller rejected the request but is reachable and authoritative
+    /// (for example still quarantining leases after a restart).
+    #[derive(Debug)]
+    struct ControllerBusy;
+
+    impl std::fmt::Display for ControllerBusy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("控制面暂不可用")
+        }
+    }
+
+    impl std::error::Error for ControllerBusy {}
+
     async fn fetch_snapshot(
         config: &Config,
+        sync_url: &Url,
         applied_epoch: Option<&str>,
         traffic: Option<vpn_api_types::traffic::TrafficReport>,
     ) -> Result<Snapshot> {
-        let mut response = config
+        let response = config
             .client
-            .post(config.sync_url.clone())
+            .post(sync_url.clone())
             .bearer_auth(config.token.as_str())
             .json(&SyncRequest {
                 traffic,
@@ -398,8 +446,11 @@ mod linux {
                 }),
             })
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err(ControllerBusy.into());
+        }
+        let mut response = response.error_for_status()?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -415,6 +466,9 @@ mod linux {
         config: Config,
         peers: PeerMap,
         applied_epoch: Option<String>,
+        /// Index into `config.sync_urls` of the controller currently followed.
+        controller: usize,
+        controller_epoch: Option<u64>,
     }
 
     impl Gateway {
@@ -465,13 +519,38 @@ mod linux {
                     } else {
                         None
                     };
-                    let snapshot =
-                        fetch_snapshot(&self.config, self.applied_epoch.as_deref(), traffic)
-                            .await?;
+                    let sync_url = &self.config.sync_urls[self.controller];
+                    let snapshot = fetch_snapshot(
+                        &self.config,
+                        sync_url,
+                        self.applied_epoch.as_deref(),
+                        traffic,
+                    )
+                    .await?;
+                    let mut seen = self.controller_epoch;
+                    accept_controller_epoch(&mut seen, snapshot.controller_epoch)
+                        .map_err(|message| anyhow!(message))?;
                     let (epoch, peers) = snapshot.validate(&self.config, started)?;
+                    self.controller_epoch = seen;
                     Ok::<_, anyhow::Error>((started, epoch, peers))
                 }
                 .await;
+                if let Err(error) = &result {
+                    // An unreachable, failing or stale controller: try the next
+                    // configured one. Epochs, not ordering, decide who is in charge.
+                    if self.config.sync_urls.len() > 1 && !error.is::<ControllerBusy>() {
+                        let previous = self.controller;
+                        self.controller = (self.controller + 1) % self.config.sync_urls.len();
+                        // A new controller issues its own epochs.
+                        self.applied_epoch = None;
+                        tracing::warn!(
+                            gateway = %self.config.id,
+                            from = %self.config.sync_urls[previous],
+                            to = %self.config.sync_urls[self.controller],
+                            "切换网关控制面地址"
+                        );
+                    }
+                }
                 match result {
                     Ok((started, epoch, peers)) => {
                         self.install(peers).await?;
@@ -899,7 +978,13 @@ mod linux {
             };
             let (ready_tx, ready_rx) = watch::channel(None);
             tracing::info!(gateway = %config.id, public_key = %config.public_key, "分布式 VPN 网关已启动");
-            let mut gateway = Gateway { config, peers: PeerMap::new(), applied_epoch: None };
+            let mut gateway = Gateway {
+                config,
+                peers: PeerMap::new(),
+                applied_epoch: None,
+                controller: 0,
+                controller_epoch: None,
+            };
             let result = tokio::select! {
                 result = gateway.sync(ready_tx) => result,
                 result = run_probe(probe, Some(ready_rx)) => result,
@@ -936,6 +1021,32 @@ pub async fn run_from_env() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[test]
+    fn agent_never_follows_an_older_controller() {
+        let mut seen = None;
+        assert!(
+            accept_controller_epoch(&mut seen, None).is_ok(),
+            "single controller"
+        );
+        assert_eq!(seen, None);
+        assert!(accept_controller_epoch(&mut seen, Some(1)).is_ok());
+        assert!(
+            accept_controller_epoch(&mut seen, Some(2)).is_ok(),
+            "promoted standby"
+        );
+        assert_eq!(seen, Some(2));
+        assert!(
+            accept_controller_epoch(&mut seen, Some(1)).is_err(),
+            "stale primary"
+        );
+        assert!(
+            accept_controller_epoch(&mut seen, None).is_err(),
+            "unfenced controller"
+        );
+        assert!(accept_controller_epoch(&mut seen, Some(2)).is_ok());
+        assert_eq!(seen, Some(2));
+    }
 
     #[tokio::test]
     async fn probe_requires_readiness_and_exact_wire_format() {

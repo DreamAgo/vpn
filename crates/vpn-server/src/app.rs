@@ -40,6 +40,10 @@ pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .route("/health", get(handlers::health::health_handler))
         .route(
+            crate::controller_ha::STATUS_PATH,
+            get(handlers::controller::status),
+        )
+        .route(
             "/api/v1/cluster/agents/{id}/sync",
             post(handlers::cluster::sync),
         )
@@ -286,6 +290,7 @@ pub fn build_router(state: AppState) -> Router {
         crate::services::client_update_service::ClientUpdateService::start(&update_service);
     }
 
+    let controller = state.controller.clone();
     Router::new()
         .merge(public_routes)
         .merge(authed_routes)
@@ -297,6 +302,19 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::Extension(update_service))
         .with_state(state)
         .fallback(handlers::static_files::static_handler)
+        .layer(axum::middleware::map_response(
+            move |mut response: axum::response::Response| {
+                let controller = controller.clone();
+                async move {
+                    // Clients learn every control origin (and the epoch) from
+                    // any response, so they can fail over to a promoted standby.
+                    if let Some(controller) = controller {
+                        controller.decorate(response.headers_mut());
+                    }
+                    response
+                }
+            },
+        ))
         .layer(middleware)
 }
 
@@ -326,6 +344,68 @@ mod tests {
             .unwrap();
         let response = app.oneshot(req).await.unwrap();
         assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn controller_status_and_headers_only_with_standby_configured() {
+        use crate::controller_ha::{ActiveRecord, Controller, HaConfig, EPOCH_HEADER, URLS_HEADER};
+        let single = build_router(AppState::new())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!single.headers().contains_key(EPOCH_HEADER));
+        let missing = build_router(AppState::new())
+            .oneshot(
+                Request::builder()
+                    .uri(crate::controller_ha::STATUS_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+
+        let mut state = AppState::new();
+        state.controller = Some(std::sync::Arc::new(Controller::new(
+            HaConfig {
+                node_id: "c103".into(),
+                peers: vec![],
+                control_urls: vec!["https://a.example".into(), "https://b.example".into()],
+            },
+            ActiveRecord {
+                node_id: "c103".into(),
+                epoch: 4,
+                since: 0,
+            },
+        )));
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(crate::controller_ha::STATUS_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[EPOCH_HEADER], "4");
+        assert_eq!(
+            response.headers()[URLS_HEADER],
+            "https://a.example,https://b.example"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let status: crate::controller_ha::Status = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (status.node_id.as_str(), status.epoch, status.active),
+            ("c103", 4, true)
+        );
     }
 
     #[tokio::test]
