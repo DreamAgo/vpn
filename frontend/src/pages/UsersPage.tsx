@@ -73,6 +73,7 @@ function describeError(err: unknown, fallback: string): string {
 const SORT_COLUMNS: Record<string, string> = {
   username: 'username',
   lastLoginAt: 'last_login_at',
+  lastOnlineAt: 'last_online_at',
   createdAt: 'created_at',
 };
 
@@ -92,6 +93,9 @@ function toQuery(values: FilterValues): ListUsersQuery {
     lastLoginFrom: numParam(values.loginFrom),
     lastLoginTo: numParam(values.loginTo),
     neverLoggedIn: values.neverLoggedIn === 'true' ? true : undefined,
+    lastOnlineFrom: numParam(values.onlineFrom),
+    lastOnlineTo: numParam(values.onlineTo),
+    neverOnline: values.neverOnline === 'true' ? true : undefined,
   };
 }
 
@@ -214,6 +218,7 @@ function UserDetailDrawer({
               { key: 'status', label: '状态', children: user.status === 'active' ? <Tag color="success">正常</Tag> : <Tag>已禁用</Tag> },
               { key: 'role', label: '角色', children: user.role === 'admin' ? <Tag color="purple">管理员</Tag> : '普通用户' },
               { key: 'devices', label: '终端', span: 2, children: <DeviceMeter user={user} /> },
+              { key: 'online', label: '最后在线时间', children: user.lastOnlineAt ? dayjs(user.lastOnlineAt).format('YYYY-MM-DD HH:mm') : '—' },
               { key: 'login', label: '最后登录', children: user.lastLoginAt ? dayjs(user.lastLoginAt).format('YYYY-MM-DD HH:mm') : '从未登录' },
               { key: 'created', label: '创建时间', children: dayjs(user.createdAt).format('YYYY-MM-DD HH:mm') },
               { key: 'id', label: '用户 ID', span: 2, children: <Text copyable className="cell-mono">{user.id}</Text> },
@@ -453,6 +458,8 @@ export function UsersPage() {
     { kind: 'select', key: 'grant', label: '审批授权', advanced: true, options: [{ value: 'active', label: '有有效授权' }, { value: 'expired', label: '仅有已到期授权' }, { value: 'none', label: '无授权' }] },
     { kind: 'select', key: 'feishu', label: '飞书', advanced: true, options: [{ value: 'bound', label: '已绑定' }, { value: 'unbound', label: '未绑定' }] },
     { kind: 'dateRange', from: 'createdFrom', to: 'createdTo', label: '创建时间', advanced: true },
+    { kind: 'dateRange', from: 'onlineFrom', to: 'onlineTo', label: '最后在线时间', advanced: true },
+    { kind: 'toggle', key: 'neverOnline', label: '从未在线', advanced: true },
     { kind: 'dateRange', from: 'loginFrom', to: 'loginTo', label: '最后登录', advanced: true },
     { kind: 'toggle', key: 'neverLoggedIn', label: '从未登录', advanced: true },
   ];
@@ -487,13 +494,13 @@ export function UsersPage() {
     { title: '审批授权', key: 'grants', width: 170, render: (_, user) => <GrantSummary user={user} now={now} /> },
     { title: '飞书', key: 'feishu', width: 140, render: (_, user) => <FeishuCell user={user} /> },
     {
-      title: '最后登录',
-      key: 'lastLoginAt',
-      dataIndex: 'lastLoginAt',
+      title: '最后在线时间',
+      key: 'lastOnlineAt',
+      dataIndex: 'lastOnlineAt',
       sorter: true,
-      sortOrder: sortOrderOf(filters, 'lastLoginAt'),
-      width: 120,
-      render: (_, user) => <RelativeTime value={user.lastLoginAt} empty="从未登录" />,
+      sortOrder: sortOrderOf(filters, 'lastOnlineAt'),
+      width: 130,
+      render: (_, user) => <RelativeTime value={user.lastOnlineAt} empty="—" />,
     },
     {
       title: '创建时间',

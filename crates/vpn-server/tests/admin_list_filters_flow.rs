@@ -298,6 +298,74 @@ async fn user_list_sort_and_page_size_limit() {
     assert_eq!(body["data"]["page_size"], json!(100));
 }
 
+/// 最后在线时间 = 名下所有终端（含已软删除）last_seen_at 的最大值；从未在线为 null。
+#[tokio::test]
+async fn user_list_last_online_at() {
+    let (app, pool, _tmp, access) = setup().await;
+    // alice 再加一台较早心跳的离线终端，不应拉低其最后在线时间；
+    // bob 加一台已删除但心跳比现有终端更新的终端，应计入（删除前确实在线过）。
+    exec(&pool, &format!(
+        "INSERT INTO peers (id, user_id, device_name, wg_public_key, vpn_ip, endpoint, os_info, last_seen_at, status, created_at, updated_at, routed_subnets, client_version) VALUES
+         ('p-a2', 'u-alice', 'alice-old', 'PKA2', '10.8.0.20', NULL, 'Linux', {a2}, 'offline', 0, 0, '', NULL),
+         ('p-b3', 'u-bob', 'bob-gone', 'PKB3', '10.8.0.21', NULL, 'Linux', {b3}, 'deleted', 0, 0, '', NULL)",
+        a2 = NOW - 5 * DAY,
+        b3 = NOW - 2 * DAY,
+    ))
+    .await;
+
+    let (status, body) = get(
+        &app,
+        "/api/v1/admin/users?role=user&order_by=username&order_dir=asc",
+        &access,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"]["items"].as_array().unwrap();
+    let last_online: Vec<Value> = items.iter().map(|u| u["last_online_at"].clone()).collect();
+    assert_eq!(last_online, [json!(NOW), json!(NOW - 2 * DAY), Value::Null]);
+    // 旧字段保留，兼容旧客户端；已删除终端不计入终端数。
+    assert_eq!(items[0]["last_login_at"], json!(NOW - DAY));
+    assert_eq!(items[1]["device_count"], json!(1));
+
+    // 排序：从未在线者在任何方向都排最后。
+    assert_eq!(
+        user_names(
+            &app,
+            &access,
+            "role=user&order_by=last_online_at&order_dir=asc"
+        )
+        .await,
+        ["bob", "alice", "carol_100%"]
+    );
+    assert_eq!(
+        user_names(&app, &access, "role=user&order_by=last_online_at").await,
+        ["alice", "bob", "carol_100%"]
+    );
+
+    // 筛选（含边界）。
+    assert_eq!(
+        user_names(&app, &access, "never_online=true&role=user").await,
+        ["carol_100%"]
+    );
+    assert_eq!(
+        user_names(&app, &access, &format!("last_online_from={}", NOW - DAY)).await,
+        ["alice"]
+    );
+    assert_eq!(
+        user_names(
+            &app,
+            &access,
+            &format!(
+                "last_online_from={}&last_online_to={}",
+                NOW - 2 * DAY,
+                NOW - DAY
+            )
+        )
+        .await,
+        ["bob"]
+    );
+}
+
 #[tokio::test]
 async fn peer_list_filters_combine() {
     let (app, _pool, _tmp, access) = setup().await;

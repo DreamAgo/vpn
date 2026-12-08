@@ -266,7 +266,10 @@ pub async fn openapi_json() -> Json<Value> {
                         { "name": "last_login_from", "in": "query", "schema": { "type": "integer", "format": "int64" } },
                         { "name": "last_login_to", "in": "query", "schema": { "type": "integer", "format": "int64" } },
                         { "name": "never_logged_in", "in": "query", "schema": { "type": "boolean" } },
-                        { "name": "order_by", "in": "query", "schema": { "type": "string", "enum": ["created_at", "username", "last_login_at"] } },
+                        { "name": "last_online_from", "in": "query", "description": "最后在线时间起（名下终端心跳时间最大值）", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "last_online_to", "in": "query", "description": "最后在线时间止（名下终端心跳时间最大值）", "schema": { "type": "integer", "format": "int64" } },
+                        { "name": "never_online", "in": "query", "description": "只看名下终端从未上报心跳的用户", "schema": { "type": "boolean" } },
+                        { "name": "order_by", "in": "query", "schema": { "type": "string", "enum": ["created_at", "username", "last_login_at", "last_online_at"] } },
                         { "name": "order_dir", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"] } }
                     ],
                     "responses": { "200": { "$ref": "#/components/responses/EnvelopePage" } }

@@ -214,6 +214,9 @@ impl UserService {
             last_login_from: query.last_login_from,
             last_login_to: query.last_login_to,
             never_logged_in: query.never_logged_in.unwrap_or(false),
+            last_online_from: query.last_online_from,
+            last_online_to: query.last_online_to,
+            never_online: query.never_online.unwrap_or(false),
             now_ms: chrono::Utc::now().timestamp_millis(),
             order_by: OrderByColumn::parse(query.order_by.as_deref()),
             order_dir: SortDir::parse(query.order_dir.as_deref()),
@@ -232,10 +235,11 @@ impl UserService {
         self.populate_approval_grants(&mut items).await?;
         let ids: Vec<&str> = items.iter().map(|user| user.id.as_str()).collect();
         let counts = self.user_repo.device_counts(&ids).await?;
-        for (user_id, total, online) in counts {
+        for (user_id, total, online, last_online_at) in counts {
             if let Some(user) = items.iter_mut().find(|user| user.id == user_id) {
                 user.device_count = total;
                 user.online_device_count = online;
+                user.last_online_at = last_online_at;
             }
         }
         Ok(Page::new(items, total, page, page_size))
@@ -353,6 +357,7 @@ fn user_row_to_dto(row: UserRow) -> UserDto {
         status: row.status,
         must_change_password: row.must_change_password,
         last_login_at: row.last_login_at,
+        last_online_at: None,
         group_ids: row.group_ids,
         max_devices: row.max_devices,
         access_mode: row.access_mode,
