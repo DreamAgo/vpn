@@ -9,6 +9,13 @@ use vpn_core::{AppError, Result};
 
 pub use super::SortDir;
 
+/// 用户“最后在线时间”的 SQL 表达式：名下所有终端（任意状态，含已软删除）心跳时间的最大值。
+///
+/// 终端在线由心跳驱动（`peers.last_seen_at` 在每次心跳时刷新，离线扫描只改 status），
+/// 因此取 `MAX(last_seen_at)` 即“最近一次在线”。从未上报心跳则为 NULL。
+const LAST_ONLINE_AT_SQL: &str =
+    "(SELECT MAX(p.last_seen_at) FROM peers p WHERE p.user_id = users.id)";
+
 /// 用户列表查询过滤条件（已归一化：page/page_size 已套用默认值，order_by 已白名单校验）。
 #[derive(Debug, Clone)]
 pub struct UserListFilter {
@@ -34,6 +41,11 @@ pub struct UserListFilter {
     pub last_login_to: Option<i64>,
     /// 只看从未登录
     pub never_logged_in: bool,
+    /// 最后在线时间范围（名下终端 last_seen_at 的最大值，unix ms，含边界）
+    pub last_online_from: Option<i64>,
+    pub last_online_to: Option<i64>,
+    /// 只看从未在线
+    pub never_online: bool,
     /// 判断授权是否到期的当前时刻（unix ms）
     pub now_ms: i64,
     /// 排序列（已白名单校验，可安全拼接进 SQL）
@@ -62,6 +74,9 @@ impl Default for UserListFilter {
             last_login_from: None,
             last_login_to: None,
             never_logged_in: false,
+            last_online_from: None,
+            last_online_to: None,
+            never_online: false,
             now_ms: 0,
             order_by: OrderByColumn::CreatedAt,
             order_dir: None,
@@ -77,6 +92,7 @@ pub enum OrderByColumn {
     CreatedAt,
     Username,
     LastLoginAt,
+    LastOnlineAt,
 }
 
 impl OrderByColumn {
@@ -85,6 +101,7 @@ impl OrderByColumn {
         match input {
             Some("username") => OrderByColumn::Username,
             Some("last_login_at") => OrderByColumn::LastLoginAt,
+            Some("last_online_at") => OrderByColumn::LastOnlineAt,
             _ => OrderByColumn::CreatedAt,
         }
     }
@@ -95,9 +112,10 @@ impl OrderByColumn {
             OrderByColumn::CreatedAt => ("created_at", SortDir::Desc),
             OrderByColumn::Username => ("username", SortDir::Asc),
             OrderByColumn::LastLoginAt => ("last_login_at", SortDir::Desc),
+            OrderByColumn::LastOnlineAt => (LAST_ONLINE_AT_SQL, SortDir::Desc),
         };
         let dir = dir.unwrap_or(default_dir);
-        // NULL（从未登录）始终排最后；id 作为稳定的次级排序键，保证翻页不重复/不漏。
+        // NULL（从未登录/从未在线）始终排最后；id 作为稳定的次级排序键，保证翻页不重复/不漏。
         format!(
             "({column} IS NULL) ASC, {column} {dir}, id {dir}",
             dir = dir.sql()
@@ -150,6 +168,9 @@ impl From<UserRowTuple> for UserRow {
         }
     }
 }
+
+/// 用户列表页的终端统计：(user_id, 有效终端数, 在线终端数, 最后在线时间 unix ms)。
+pub type UserDeviceStats = (String, i64, i64, Option<i64>);
 
 #[derive(Debug, Clone)]
 pub struct UserRow {
@@ -676,14 +697,20 @@ impl SqliteUserRepository {
         Ok(rows.into_iter().map(UserRow::from).collect())
     }
 
-    /// 当前页用户的终端统计：(user_id, 有效终端数, 在线终端数)。
-    pub async fn device_counts(&self, user_ids: &[&str]) -> Result<Vec<(String, i64, i64)>> {
+    /// 当前页用户的终端统计：(user_id, 有效终端数, 在线终端数, 最后在线时间)。
+    ///
+    /// 有效/在线终端数不计已删除/强制下线的终端；最后在线时间与 [`LAST_ONLINE_AT_SQL`]
+    /// 口径一致，取该用户全部终端（含已软删除）`last_seen_at` 的最大值。
+    pub async fn device_counts(&self, user_ids: &[&str]) -> Result<Vec<UserDeviceStats>> {
         if user_ids.is_empty() {
             return Ok(Vec::new());
         }
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT user_id, COUNT(*), COALESCE(SUM(status = 'online'), 0) FROM peers \
-             WHERE status NOT IN ('deleted', 'force_removed') AND user_id IN (",
+            "SELECT user_id, \
+                    COALESCE(SUM(status NOT IN ('deleted', 'force_removed')), 0), \
+                    COALESCE(SUM(status = 'online'), 0), \
+                    MAX(last_seen_at) \
+             FROM peers WHERE user_id IN (",
         );
         let mut ids = query.separated(", ");
         for id in user_ids {
@@ -821,6 +848,23 @@ impl SqliteUserRepository {
         if let Some(to) = filter.last_login_to {
             clause(qb);
             qb.push("last_login_at <= ");
+            qb.push_bind(to);
+        }
+        if filter.never_online {
+            clause(qb);
+            qb.push(LAST_ONLINE_AT_SQL);
+            qb.push(" IS NULL");
+        }
+        if let Some(from) = filter.last_online_from {
+            clause(qb);
+            qb.push(LAST_ONLINE_AT_SQL);
+            qb.push(" >= ");
+            qb.push_bind(from);
+        }
+        if let Some(to) = filter.last_online_to {
+            clause(qb);
+            qb.push(LAST_ONLINE_AT_SQL);
+            qb.push(" <= ");
             qb.push_bind(to);
         }
     }

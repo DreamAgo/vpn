@@ -19,6 +19,10 @@ pub struct UserDto {
     pub must_change_password: bool,
     /// 最后登录时间（unix ms），从未登录为 None
     pub last_login_at: Option<i64>,
+    /// 最后在线时间（unix ms）：名下所有终端（含已软删除）心跳时间 `last_seen_at` 的最大值，
+    /// 从未在线为 None（仅列表接口填充；旧服务端响应缺省该字段时为 None）。
+    #[serde(default)]
+    pub last_online_at: Option<i64>,
     /// 所属用户组 id 列表（可属多个组；未分组为空，前端用组列表解析名称）。
     #[serde(default)]
     pub group_ids: Vec<String>,
@@ -126,6 +130,15 @@ pub struct ListUsersQuery {
     /// 只看从未登录的用户
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub never_logged_in: Option<bool>,
+    /// 最后在线时间起（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_online_from: Option<i64>,
+    /// 最后在线时间止（unix ms，含）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_online_to: Option<i64>,
+    /// 只看从未在线（名下终端从未上报过心跳）的用户
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never_online: Option<bool>,
 }
 
 /// 更新用户请求（PATCH）。支持改 status（禁用/启用）与 max_devices（终端上限），
@@ -170,4 +183,34 @@ pub struct FeishuLookupRequest {
 pub struct UpdateGrantExpiryRequest {
     pub expires_at: i64,
     pub expected_expires_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧服务端响应不含 last_online_at 时按 None 反序列化（兼容旧版本）。
+    #[test]
+    fn user_dto_without_last_online_at_defaults_to_none() {
+        let json = serde_json::json!({
+            "id": "u1",
+            "username": "alice",
+            "email": "alice@example.com",
+            "role": "user",
+            "status": "active",
+            "must_change_password": false,
+            "last_login_at": 1000,
+            "access_mode": "legacy",
+            "approval_grants": [],
+            "created_at": 1
+        });
+        let dto: UserDto = serde_json::from_value(json).unwrap();
+        assert_eq!(dto.last_login_at, Some(1000));
+        assert_eq!(dto.last_online_at, None);
+
+        let mut dto = dto;
+        dto.last_online_at = Some(2000);
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["last_online_at"], 2000);
+    }
 }

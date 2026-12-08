@@ -300,6 +300,8 @@ export interface UserDto {
   status: string; // "active" | "disabled"
   mustChangePassword: boolean;
   lastLoginAt: number | null;
+  /** 最后在线时间：名下所有终端（含已删除）最近一次心跳（unix ms）；从未在线为 null，仅列表接口填充 */
+  lastOnlineAt?: number | null;
   accessMode?: 'legacy' | 'approval_required';
   approvalGrants?: UserApprovalGrantDto[];
   feishuBindings?: FeishuBindingDto[];
@@ -388,6 +390,9 @@ export interface ListUsersQuery {
   lastLoginFrom?: number;
   lastLoginTo?: number;
   neverLoggedIn?: boolean;
+  lastOnlineFrom?: number;
+  lastOnlineTo?: number;
+  neverOnline?: boolean;
   orderBy?: string;
   orderDir?: 'asc' | 'desc';
 }
