@@ -51,6 +51,8 @@ pub use user_service::UserService;
 
 pub mod client_update_service;
 pub mod feishu_directory_service;
+pub mod feishu_long_connection;
 pub use feishu_directory_service::{FeishuDirectoryService, ReqwestDirectoryApi};
+pub use feishu_long_connection::{FeishuEventSink, FeishuLongConnection, ServiceEventSink};
 
 pub mod traffic_service;

@@ -8,6 +8,7 @@ import {
   Form,
   Input,
   Modal,
+  Radio,
   Space,
   Switch,
   Tag,
@@ -19,6 +20,7 @@ import { SaveOutlined } from '@ant-design/icons';
 import { systemApi } from '@/services/auth';
 import { SettingsPage } from '@/components/SettingsPage';
 import type {
+  FeishuEventMode,
   IntegrationSettingsView,
   SecretUpdate,
   UpdateIntegrationSettingsRequest,
@@ -31,6 +33,7 @@ interface FormValues {
   appSecret?: string;
   clearAppSecret?: boolean;
   approvalEnabled: boolean;
+  eventMode: FeishuEventMode;
   approvalCode?: string;
   groupControlId?: string;
   expiryControlId?: string;
@@ -57,6 +60,7 @@ function valuesFrom(view: IntegrationSettingsView): FormValues {
     appId: desired.feishuLogin.appId ?? undefined,
     redirectUri: desired.feishuLogin.redirectUri ?? undefined,
     approvalEnabled: desired.feishuApproval.enabled,
+    eventMode: desired.feishuApproval.eventMode ?? 'webhook',
     approvalCode: desired.feishuApproval.approvalCode ?? undefined,
     groupControlId: desired.feishuApproval.groupControlId ?? undefined,
     expiryControlId: desired.feishuApproval.expiryControlId ?? undefined,
@@ -175,6 +179,7 @@ export function IntegrationSettingsPage() {
           values.clearVerificationToken
         ),
         encryptKey: secret(values.encryptKey, values.clearEncryptKey),
+        eventMode: values.eventMode,
       },
       externalOptions: { token: secret(values.optionsToken, values.clearOptionsToken) },
     };
@@ -182,12 +187,16 @@ export function IntegrationSettingsPage() {
   };
 
   const desired = query.data?.desired;
+  const eventMode = Form.useWatch('eventMode', form) ?? 'webhook';
+  const longConnection = eventMode === 'long_connection';
+  const modeLabel = (mode?: FeishuEventMode) => (mode === 'long_connection' ? '长连接' : 'Webhook');
   return (
     <SettingsPage
       title="集成设置"
       description="管理飞书登录、审批和外部选项。密钥类配置只显示是否已设置，不会回显"
       sections={[
         { id: 'int-login', title: '飞书登录' },
+        { id: 'int-events', title: '飞书事件接收' },
         { id: 'int-sync', title: '飞书用户状态同步' },
         { id: 'int-approval', title: '飞书审批' },
         { id: 'int-options', title: '审批外部选项' },
@@ -213,7 +222,7 @@ export function IntegrationSettingsPage() {
         <Alert
           type="info"
           showIcon
-          message={`当前运行：飞书登录${query.data.applied.feishuLogin.enabled ? '已启用' : '已关闭'}；飞书审批${query.data.applied.feishuApproval.enabled ? '已启用' : '已关闭'}`}
+          message={`当前运行：飞书登录${query.data.applied.feishuLogin.enabled ? '已启用' : '已关闭'}；飞书审批${query.data.applied.feishuApproval.enabled ? '已启用' : '已关闭'}；事件接收方式 ${modeLabel(query.data.applied.feishuApproval.eventMode)}`}
         />
       )}
       <Form
@@ -225,7 +234,7 @@ export function IntegrationSettingsPage() {
           setDirty(true);
         }}
         onFinish={submit}
-        initialValues={{ loginEnabled: false, approvalEnabled: false }}
+        initialValues={{ loginEnabled: false, approvalEnabled: false, eventMode: 'webhook' }}
       >
         <Card id="int-login" title="飞书登录" loading={query.isLoading}>
           <Form.Item name="loginEnabled" label="启用飞书登录" valuePropName="checked">
@@ -247,6 +256,34 @@ export function IntegrationSettingsPage() {
           </Form.Item>
         </Card>
 
+        <Card id="int-events" title="飞书事件接收" style={{ marginTop: 16 }}>
+          <Form.Item name="eventMode" label="接收方式">
+            <Radio.Group
+              options={[
+                { value: 'webhook', label: 'Webhook（飞书推送到本服务的公网地址）' },
+                { value: 'long_connection', label: '长连接（本服务主动连接飞书，无需公网回调地址）' },
+              ]}
+            />
+          </Form.Item>
+          {longConnection ? (
+            <>
+              <Typography.Paragraph>
+                适用于域名未备案、无公网 HTTPS 入口或被网络策略拦截的部署。长连接使用上方飞书登录的 App ID 和 App Secret 建立，审批事件和通讯录事件都从这条连接接收。
+              </Typography.Paragraph>
+              <Typography.Paragraph>
+                保存并重启服务端后，到飞书开放平台“事件与回调 → 事件配置”把订阅方式改为“使用长连接接收事件”。飞书会检查是否有在线连接，服务端需先完成重启。
+              </Typography.Paragraph>
+              <Typography.Paragraph type="secondary">
+                同一飞书应用只应有一台服务端使用长连接：飞书会把每个事件随机投给其中一条在线连接。
+              </Typography.Paragraph>
+            </>
+          ) : (
+            <Typography.Paragraph type="secondary">
+              飞书开放平台的订阅方式需选择“将事件发送至开发者服务器”，请求地址必须能从公网访问，并需配置下方的 Verification Token 和 Encrypt Key。
+            </Typography.Paragraph>
+          )}
+        </Card>
+
         <Card id="int-sync" title="飞书用户状态同步" style={{ marginTop: 16 }}>
           <Typography.Paragraph>
             只同步已绑定飞书的 VPN 账号；手动创建且未绑定的账号不受影响。可在用户管理中绑定用户、查看飞书状态和手动同步。
@@ -255,13 +292,21 @@ export function IntegrationSettingsPage() {
           <Typography.Paragraph>
             启用飞书登录并重启后，会自动逐项校对已绑定身份。请为应用开通通讯录用户信息、状态及邮箱读取权限，并将目标人员加入可见范围。
           </Typography.Paragraph>
-          <Typography.Paragraph>
-            已启用审批时，继续使用原审批事件请求地址，添加员工信息变更、员工离职和员工入职事件即可；仅使用通讯录同步时，请使用下方地址。
-          </Typography.Paragraph>
-          <Typography.Text code copyable>{`${window.location.origin}/api/v1/integrations/feishu/contact-events`}</Typography.Text>
-          <Typography.Paragraph type="secondary">
-            事件使用下方同一组 Verification Token 和 Encrypt Key。审批的“订阅审批事件”按钮不会代替通讯录事件订阅。
-          </Typography.Paragraph>
+          {longConnection ? (
+            <Typography.Paragraph>
+              在飞书开放平台添加员工信息变更、员工离职和员工入职事件即可，事件经长连接送达。审批的“订阅审批事件”按钮不会代替通讯录事件订阅。
+            </Typography.Paragraph>
+          ) : (
+            <>
+              <Typography.Paragraph>
+                已启用审批时，继续使用原审批事件请求地址，添加员工信息变更、员工离职和员工入职事件即可；仅使用通讯录同步时，请使用下方地址。
+              </Typography.Paragraph>
+              <Typography.Text code copyable>{`${window.location.origin}/api/v1/integrations/feishu/contact-events`}</Typography.Text>
+              <Typography.Paragraph type="secondary">
+                事件使用下方同一组 Verification Token 和 Encrypt Key。审批的“订阅审批事件”按钮不会代替通讯录事件订阅。
+              </Typography.Paragraph>
+            </>
+          )}
         </Card>
 
         <Card id="int-approval" title="飞书审批" style={{ marginTop: 16 }}>
@@ -271,8 +316,13 @@ export function IntegrationSettingsPage() {
           <Form.Item name="expiryControlId" label="到期日控件 ID"><Input /></Form.Item>
           <Form.Item name="reasonControlId" label="申请原因控件 ID"><Input /></Form.Item>
           <Form.Item name="maxDevicesControlId" label="终端上限控件 ID" extra="可选；配置后审批表单须填写 1–100 的整数，审批通过后更新终端上限。留空则保持原有上限。"><Input /></Form.Item>
-          <SecretField formName="verificationToken" clearName="clearVerificationToken" label="Verification Token" isSet={desired?.feishuApproval.verificationTokenSet} />
-          <SecretField formName="encryptKey" clearName="clearEncryptKey" label="Encrypt Key" isSet={desired?.feishuApproval.encryptKeySet} />
+          {!longConnection && (
+            <Typography.Paragraph type="secondary">
+              审批事件请求地址：<Typography.Text code copyable>{`${window.location.origin}/api/v1/integrations/feishu/approval-events`}</Typography.Text>
+            </Typography.Paragraph>
+          )}
+          <SecretField formName="verificationToken" clearName="clearVerificationToken" label="Verification Token" isSet={desired?.feishuApproval.verificationTokenSet} extra={longConnection ? '长连接方式可不填。' : undefined} />
+          <SecretField formName="encryptKey" clearName="clearEncryptKey" label="Encrypt Key" isSet={desired?.feishuApproval.encryptKeySet} extra={longConnection ? '长连接方式可不填；若飞书应用设置了 Encrypt Key，填写后可解密加密推送。' : undefined} />
           <Space direction="vertical" style={{ width: '100%' }}>
             <Typography.Text strong>审批事件订阅</Typography.Text>
             <Typography.Text type="secondary">
@@ -350,14 +400,16 @@ function SecretField({
   clearName,
   label,
   isSet,
+  extra,
 }: {
   formName: keyof FormValues;
   clearName: keyof FormValues;
   label: string;
   isSet?: boolean;
+  extra?: string;
 }) {
   return (
-    <Form.Item label={`${label}（${isSet ? '已设置' : '未设置'}）`}>
+    <Form.Item label={`${label}（${isSet ? '已设置' : '未设置'}）`} extra={extra}>
       <Space direction="vertical" style={{ width: '100%' }}>
         <Form.Item name={formName} noStyle><Input.Password autoComplete="new-password" placeholder="留空保持现值" /></Form.Item>
         <Form.Item name={clearName} valuePropName="checked" noStyle><Checkbox>清除现有 {label}</Checkbox></Form.Item>

@@ -412,6 +412,29 @@ async fn run(
         None
     };
 
+    // 长连接与 Webhook 二选一由飞书应用后台决定；此处只在管理员选择长连接时主动建连，
+    // 避免多台服务端共用同一应用时事件被随机投到未配置的节点。
+    if config.feishu.enabled()
+        && config.feishu_approval.event_mode
+            == vpn_api_types::system::FeishuEventMode::LongConnection
+    {
+        vpn_server::services::FeishuLongConnection::new(
+            config.feishu.app_id.clone().expect("enabled app ID"),
+            config
+                .feishu
+                .app_secret
+                .clone()
+                .expect("enabled app secret"),
+            config.feishu_approval.encrypt_key.clone(),
+            Arc::new(vpn_server::services::ServiceEventSink::new(
+                feishu_approval_service.clone(),
+                feishu_directory_service.clone(),
+            )),
+        )?
+        .spawn();
+        tracing::info!("飞书事件接收方式：长连接");
+    }
+
     // Epic 5：审计服务 + 清理任务
     let audit_repo = SqliteAuditLogRepository::new(pool.clone());
     let audit_service = Arc::new(AuditService::new(audit_repo));

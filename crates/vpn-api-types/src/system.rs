@@ -565,6 +565,27 @@ pub struct SecretUpdate {
     pub clear: bool,
 }
 
+/// 飞书事件（审批、通讯录）送达本服务的方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeishuEventMode {
+    /// 飞书向公网 HTTPS 地址推送，需要 Verification Token 与 Encrypt Key。
+    #[default]
+    Webhook,
+    /// 服务端主动与飞书建立 WebSocket 长连接，无需公网回调地址。
+    LongConnection,
+}
+
+impl FeishuEventMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "webhook" => Some(Self::Webhook),
+            "long_connection" => Some(Self::LongConnection),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeishuApprovalSubscriptionView {
     pub app_id: Option<String>,
@@ -592,6 +613,8 @@ pub struct FeishuApprovalSettingsView {
     pub max_devices_control_id: Option<String>,
     pub verification_token_set: bool,
     pub encrypt_key_set: bool,
+    #[serde(default)]
+    pub event_mode: FeishuEventMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,6 +659,8 @@ pub struct UpdateFeishuApprovalSettings {
     pub verification_token: SecretUpdate,
     #[serde(default)]
     pub encrypt_key: SecretUpdate,
+    #[serde(default)]
+    pub event_mode: FeishuEventMode,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

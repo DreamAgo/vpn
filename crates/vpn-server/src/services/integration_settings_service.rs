@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use vpn_api_types::system::{
-    FeishuApprovalSettingsView, FeishuApprovalSubscriptionView, FeishuExternalOptionsSettingsView,
-    FeishuLoginSettingsView, IntegrationSettingsSnapshotView, IntegrationSettingsView,
-    SecretUpdate, UpdateIntegrationSettingsRequest,
+    FeishuApprovalSettingsView, FeishuApprovalSubscriptionView, FeishuEventMode,
+    FeishuExternalOptionsSettingsView, FeishuLoginSettingsView, IntegrationSettingsSnapshotView,
+    IntegrationSettingsView, SecretUpdate, UpdateIntegrationSettingsRequest,
 };
 use vpn_core::{AppError, Result};
 
@@ -48,6 +48,9 @@ struct StoredFeishuApproval {
     max_devices_control_id: Option<String>,
     verification_token: Option<String>,
     encrypt_key: Option<String>,
+    /// 旧快照没有该字段，按 Webhook 读取以保持原行为。
+    #[serde(default)]
+    event_mode: FeishuEventMode,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +294,7 @@ impl StoredIntegrationSettings {
                 max_devices_control_id: clean(approval.max_devices_control_id.clone()),
                 verification_token: clean(approval.verification_token.clone()),
                 encrypt_key: clean(approval.encrypt_key.clone()),
+                event_mode: approval.event_mode,
             },
             external_options: StoredExternalOptions {
                 token: clean(options.token.clone()),
@@ -360,19 +364,28 @@ impl StoredIntegrationSettings {
             validate_redirect_uri(uri)?;
         }
 
-        let approval_values = [
+        let webhook = self.feishu_approval.event_mode == FeishuEventMode::Webhook;
+        let mut approval_values = vec![
             self.feishu_approval.approval_code.as_deref(),
             self.feishu_approval.group_control_id.as_deref(),
             self.feishu_approval.expiry_control_id.as_deref(),
             self.feishu_approval.reason_control_id.as_deref(),
-            self.feishu_approval.verification_token.as_deref(),
-            self.feishu_approval.encrypt_key.as_deref(),
         ];
+        if webhook {
+            // 长连接不经过公网回调，事件凭据可留空；Webhook 必须能验签解密。
+            approval_values.push(self.feishu_approval.verification_token.as_deref());
+            approval_values.push(self.feishu_approval.encrypt_key.as_deref());
+        }
         if approval_values.iter().any(|value| value.is_some())
             && !approval_values.iter().all(|value| value.is_some())
         {
-            return Err("飞书审批六项配置必须同时设置".to_string());
+            return Err(if webhook {
+                "飞书审批六项配置必须同时设置".to_string()
+            } else {
+                "飞书审批 Code 与三个控件 ID 必须同时设置".to_string()
+            });
         }
+
         if self.feishu_approval.enabled {
             if !self.feishu_login.enabled {
                 return Err("飞书审批依赖已启用的飞书登录".to_string());
@@ -435,6 +448,7 @@ impl StoredIntegrationSettings {
                     request.feishu_approval.encrypt_key,
                     "Encrypt Key",
                 )?,
+                event_mode: request.feishu_approval.event_mode,
             },
             external_options: StoredExternalOptions {
                 token: apply_secret(
@@ -471,12 +485,14 @@ impl StoredIntegrationSettings {
                 max_devices_control_id: self.feishu_approval.max_devices_control_id.clone(),
                 verification_token: self.feishu_approval.verification_token.clone(),
                 encrypt_key: self.feishu_approval.encrypt_key.clone(),
+                event_mode: self.feishu_approval.event_mode,
             }
         } else {
             // 通讯录回调与审批共用事件凭据，停用审批不应清空凭据。
             FeishuApprovalConfig {
                 verification_token: self.feishu_approval.verification_token.clone(),
                 encrypt_key: self.feishu_approval.encrypt_key.clone(),
+                event_mode: self.feishu_approval.event_mode,
                 ..FeishuApprovalConfig::default()
             }
         };
@@ -503,6 +519,7 @@ impl StoredIntegrationSettings {
                 max_devices_control_id: self.feishu_approval.max_devices_control_id.clone(),
                 verification_token_set: self.feishu_approval.verification_token.is_some(),
                 encrypt_key_set: self.feishu_approval.encrypt_key.is_some(),
+                event_mode: self.feishu_approval.event_mode,
             },
             external_options: FeishuExternalOptionsSettingsView {
                 token_set: self.external_options.token.is_some(),
@@ -666,6 +683,7 @@ mod tests {
                 max_devices_control_id: None,
                 verification_token: SecretUpdate::default(),
                 encrypt_key: SecretUpdate::default(),
+                event_mode: Default::default(),
             },
             external_options: vpn_api_types::system::UpdateFeishuExternalOptionsSettings {
                 token: SecretUpdate::default(),
@@ -690,6 +708,7 @@ mod tests {
                 value: Some("abcdefghijklmnop".into()),
                 clear: false,
             },
+            event_mode: Default::default(),
         };
         request
     }
@@ -704,6 +723,37 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn long_connection_mode_drops_webhook_secret_requirement_and_survives_restart() {
+        // 旧快照没有 event_mode，必须按 Webhook 读取。
+        let legacy: StoredFeishuApproval = serde_json::from_value(serde_json::json!({
+            "enabled": false, "approval_code": null, "group_control_id": null,
+            "expiry_control_id": null, "reason_control_id": null,
+            "max_devices_control_id": null, "verification_token": null, "encrypt_key": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.event_mode, FeishuEventMode::Webhook);
+
+        let (service, _) = setup().await;
+        let mut webhook = approval_request();
+        webhook.feishu_approval.verification_token = SecretUpdate::default();
+        webhook.feishu_approval.encrypt_key = SecretUpdate::default();
+        assert!(service.update(webhook.clone(), "kernel").await.is_err());
+
+        let mut long = webhook;
+        long.feishu_approval.event_mode = FeishuEventMode::LongConnection;
+        let view = service.update(long, "kernel").await.unwrap();
+        assert_eq!(
+            view.desired.feishu_approval.event_mode,
+            FeishuEventMode::LongConnection
+        );
+        let service = restart(&service).await;
+        let (_, approval, _) = service.applied_runtime();
+        assert_eq!(approval.event_mode, FeishuEventMode::LongConnection);
+        assert!(approval.enabled());
+        assert!(approval.encrypt_key.is_none());
     }
 
     #[tokio::test]
@@ -885,6 +935,7 @@ mod tests {
                 max_devices_control_id: None,
                 verification_token: Some("1234567890123456".into()),
                 encrypt_key: Some("abcdefghijklmnop".into()),
+                event_mode: Default::default(),
             },
             &FeishuApprovalOptionsConfig::default(),
         );
