@@ -21,6 +21,7 @@ pub enum ControlOrigins {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Store(Arc<dyn ControlUrlStore>),
     /// In-memory only (the macOS helper receives them with the request).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Seed(Vec<String>),
 }
 use vpn_cli::cluster::{self, GatewayReconnect, GatewayRetry};
