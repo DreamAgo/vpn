@@ -28,10 +28,11 @@ use vpn_server::{
 };
 
 fn main() -> anyhow::Result<()> {
-    // 初始化 tracing（JSON 输出到 stdout，由 RUST_LOG 控制级别）
+    // 初始化 tracing（JSON 输出到 stdout，由 RUST_LOG 控制级别；时间戳固定为上海时间）
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_timer(vpn_server::log_time::ShanghaiTime)
         .json()
         .with_target(true)
         .init();
