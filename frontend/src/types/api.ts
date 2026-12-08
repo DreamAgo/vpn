@@ -224,6 +224,7 @@ export interface IntegrationSettingsSnapshot {
     maxDevicesControlId: string | null;
     verificationTokenSet: boolean;
     encryptKeySet: boolean;
+    eventMode: FeishuEventMode;
   };
   externalOptions: {
     tokenSet: boolean;
@@ -235,6 +236,9 @@ export interface IntegrationSettingsView {
   desired: IntegrationSettingsSnapshot;
   restartRequired: boolean;
 }
+
+/** 飞书事件送达方式：公网 Webhook 推送，或服务端主动建立的长连接。 */
+export type FeishuEventMode = 'webhook' | 'long_connection';
 
 export interface FeishuApprovalSubscriptionView {
   appId: string | null;
@@ -259,6 +263,7 @@ export interface UpdateIntegrationSettingsRequest {
     maxDevicesControlId?: string | null;
     verificationToken: SecretUpdate;
     encryptKey: SecretUpdate;
+    eventMode: FeishuEventMode;
   };
   externalOptions: {
     token: SecretUpdate;

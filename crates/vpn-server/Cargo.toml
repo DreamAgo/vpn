@@ -28,6 +28,8 @@ tower-http = { workspace = true }
 rustls = { workspace = true }
 rustls-acme = { workspace = true }
 tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+webpki-roots = { workspace = true }
 futures = { workspace = true }
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }

@@ -321,7 +321,21 @@ impl FeishuApprovalService {
                 "飞书审批事件缺少完整 X-Lark 签名头".into(),
             ));
         }
+        self.accept_verified(&event).await
+    }
 
+    /// 长连接通道已由 App 凭据鉴权，事件为明文；与 Webhook 共用同一 durable inbox。
+    pub async fn accept_long_connection_event(&self, event: &Value) -> Result<()> {
+        if !self.config.enabled() {
+            return Err(disabled());
+        }
+        let _maintenance = self.maintenance.read().await;
+        self.accept_verified(event).await.map(|_| ())
+    }
+
+    /// 调用方须已完成来源鉴权并持有 maintenance 读锁。
+    async fn accept_verified(&self, event: &Value) -> Result<ApprovalWebhookReply> {
+        let event = event.clone();
         if string_at(&event, &["header.event_type"])
             .is_some_and(|kind| kind.starts_with("contact."))
         {
@@ -1177,6 +1191,7 @@ mod tests {
             max_devices_control_id: None,
             verification_token: Some("verification-token".into()),
             encrypt_key: Some("encrypt-key".into()),
+            event_mode: Default::default(),
         };
         let service = FeishuApprovalService::new(
             config,

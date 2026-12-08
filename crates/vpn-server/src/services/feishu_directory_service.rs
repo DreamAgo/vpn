@@ -426,6 +426,11 @@ impl FeishuDirectoryService {
         self.enqueue_event(&event).await?;
         Ok(ApprovalWebhookReply::Ack)
     }
+    /// 长连接通道送达的通讯录事件：通道已由 App 凭据鉴权，只需与恢复流程互斥。
+    pub async fn accept_long_connection_event(&self, event: &Value) -> Result<()> {
+        let _maintenance = self.maintenance.read().await;
+        self.enqueue_event(event).await
+    }
     pub(crate) async fn enqueue_event(&self, event: &Value) -> Result<()> {
         if string_at(event, &["header.app_id"]).as_deref() != Some(self.app_id.as_str()) {
             return Err(AppError::Validation("飞书事件 App ID 不匹配".into()));

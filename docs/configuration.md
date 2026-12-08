@@ -1,6 +1,6 @@
 # 配置参考
 
-`vpn-server` 的启动基础设施通过环境变量注入；数据面和飞书集成参数只在对应聚合配置尚不存在时读取环境变量，随后存入数据库并通过管理后台修改。下表共 45 项：`ServerConfig` 读取的 44 项，以及 tracing 直接读取的 `RUST_LOG`。
+`vpn-server` 的启动基础设施通过环境变量注入；数据面和飞书集成参数只在对应聚合配置尚不存在时读取环境变量，随后存入数据库并通过管理后台修改。下表共 46 项：`ServerConfig` 读取的 45 项，以及 tracing 直接读取的 `RUST_LOG`。
 
 ## 服务端环境变量
 
@@ -43,16 +43,17 @@
 | `VPN_FEISHU_APP_SECRET` | （无） | 飞书登录 App Secret（敏感）；仅首次初始化，API 永不回显。 |
 | `VPN_FEISHU_REDIRECT_URI` | （无） | 飞书 OAuth HTTPS 回调；固定路径 `/api/v1/auth/feishu/callback`。 |
 | `VPN_FEISHU_APPROVAL_OPTIONS_TOKEN` | （无） | 飞书审批“关联外部选项”请求校验 token。至少 32 个字符；应使用独立高熵随机值。 |
-| `VPN_FEISHU_APPROVAL_CODE` | （无） | 只接受该审批定义 Code 的网络授权审批。与下列五项全部配置时启用审批 webhook。 |
+| `VPN_FEISHU_APPROVAL_CODE` | （无） | 只接受该审批定义 Code 的网络授权审批。与下列控件 ID（Webhook 方式另需 Token 与 Encrypt Key）全部配置时启用审批。 |
 | `VPN_FEISHU_APPROVAL_GROUP_CONTROL_ID` | （无） | “网络组”控件的稳定 ID；支持单选或多选；值必须是 `user_groups` 外部选项返回的用户组 ID，不能使用组名称。 |
 | `VPN_FEISHU_APPROVAL_EXPIRY_CONTROL_ID` | （无） | “授权到期日期”控件的稳定 ID。到期日按上海时区次日 00:00 保存为独占 `expires_at`。 |
 | `VPN_FEISHU_APPROVAL_REASON_CONTROL_ID` | （无） | “申请事由”控件的稳定 ID。 |
-| `VPN_FEISHU_APPROVAL_VERIFICATION_TOKEN` | （无） | 飞书事件订阅 Verification Token（敏感值）。 |
-| `VPN_FEISHU_APPROVAL_ENCRYPT_KEY` | （无） | 飞书事件订阅 Encrypt Key（敏感值）；服务端只接受验签成功的加密事件。 |
+| `VPN_FEISHU_APPROVAL_VERIFICATION_TOKEN` | （无） | 飞书事件订阅 Verification Token（敏感值）；长连接方式可不配置。 |
+| `VPN_FEISHU_APPROVAL_ENCRYPT_KEY` | （无） | 飞书事件订阅 Encrypt Key（敏感值）；Webhook 只接受验签成功的加密事件。长连接方式可不配置，配置后用于解密加密推送。 |
+| `VPN_FEISHU_EVENT_MODE` | `webhook` | 飞书审批与通讯录事件的接收方式：`webhook`（飞书推送到公网回调地址）或 `long_connection`（服务端主动连接飞书，无需公网回调）。其他值启动失败。 |
 | `VPN_FEISHU_APPROVAL_MAX_DEVICES_CONTROL_ID` | （无） | 可选的“终端上限”数字控件稳定 ID；填写 1–100 的整数，审批通过后覆盖申请人的终端上限。未配置时保留原值，新用户默认 1。 |
 | `RUST_LOG` | `info` | 日志级别（tracing EnvFilter 语法），如 `vpn_server=debug,info`。 |
 
-> `RUST_LOG` 由 tracing 运行库读取，不计入上述 `ServerConfig` 的 44 项；它和监听、数据库、数据目录、审计保留期及系统密钥继续属于部署层配置。
+> `RUST_LOG` 由 tracing 运行库读取，不计入上述 `ServerConfig` 的 45 项；它和监听、数据库、数据目录、审计保留期及系统密钥继续属于部署层配置。
 
 审批终端上限也可在管理后台「集成设置 → 飞书审批 → 终端上限控件 ID」配置，保存并重启服务端后生效。配置后，审批表单必须包含该控件及有效值；缺失、重复控件或非法值会拒绝整单授权。上限与网络授权在同一事务提交，每个审批实例仅首次应用时更新上限；重复回调不会覆盖后续审批或管理员修改。调低不会注销已注册终端，仅限制后续新终端注册。上限不会随网络授权到期自动恢复；不同审批实例按首次成功处理的顺序更新。
 
@@ -62,7 +63,7 @@
 - 数据目录会在启动时自动创建；SQLite 数据库父目录目前必须由部署提前创建。
 - 未配置 `VPN_FEISHU_APPROVAL_OPTIONS_TOKEN` 时，飞书审批外部选项接口返回 HTTP 503。
 - `VPN_FEISHU_APPROVAL_OPTIONS_TOKEN` 少于 32 个字符时启动失败。
-- 飞书审批配置只设置一部分时启动失败；启用审批时还必须完整配置飞书 App ID、App Secret 和 HTTPS Redirect URI，确保审批创建的账号可以通过飞书登录；Verification Token 少于 16 字符或 Encrypt Key 少于 16 字符时启动失败。
+- 飞书审批配置只设置一部分时启动失败（长连接方式下 Verification Token 与 Encrypt Key 不计入必填项）；启用审批时还必须完整配置飞书 App ID、App Secret 和 HTTPS Redirect URI，确保审批创建的账号可以通过飞书登录；Verification Token 少于 16 字符或 Encrypt Key 少于 16 字符时启动失败。
 - 启用飞书审批网络授权时会强制探测 `nft` 并在恢复 kernel peer 前安装 ACL；缺少 `nftables`、权限不足或规则失败时拒绝启动，不会退化为仅下发客户端路由。未启用审批的既有 kernel 部署保持原行为。
 - 数据库尚无 v3 网络参数时，服务会迁移已有 `network_settings_v2`（再向前兼容 v1 MTU），并将 `VPN_SUBNET`、`VPN_LISTEN_PORT`、`VPN_ENDPOINT`、`VPN_WG_BACKEND`、`VPN_WG_INTERFACE`、`VPN_OBFS_*`、`VPN_DNS_*` 与 MTU 环境变量作为一次性种子。整组 JSON 落库后，非秘密环境变量变化不会覆盖后台配置；存量 JSON 损坏时拒绝启动，不会静默回退。`VPN_OBFS_PSK` 始终只从秘密环境变量读取，API 不返回其内容。
 - 启用混淆传输时还会按 `VPN_OBFS_MODE` 与 `VPN_OBFS_PATH_MTU` 计算安全内层上限：`fixed` 的默认值、`auto` 的最小值不得超过该上限。路径连 1280 都无法承载时拒绝启动；后台保存同样返回明确校验错误，避免客户端重连后才失败。
@@ -74,6 +75,16 @@
 页面只返回 `app_secret_set`、`verification_token_set`、`encrypt_key_set` 和 `token_set`，不会读取或回显秘密。秘密输入留空表示保持，填写新值表示替换；清除必须勾选对应危险操作并二次确认。聚合 JSON 虽不经 API 暴露，但会进入数据库备份，因此备份文件必须按敏感凭证保护。
 
 飞书回调必须是合法 HTTPS URL，不得包含用户名、密码、query 或 fragment，路径必须严格为 `/api/v1/auth/feishu/callback`。审批依赖已启用的飞书登录；Verification Token 与 Encrypt Key 至少 16 字符，外部选项 Token 至少 32 字符。只要仍有 `approval_required` 用户，后台就拒绝关闭审批，管理员需先按后续迁移流程处理这些用户，避免取消服务端 ACL 后意外放权。
+
+### 飞书事件长连接
+
+当回调域名无法被飞书访问时（例如阿里云大陆机房的未备案域名会被按 SNI 拦截，飞书后台保存请求地址时报 `url invalid`），可在「集成设置 → 飞书事件接收」选择“长连接”：
+
+1. 保存并重启服务端。服务端会用飞书登录的 App ID/App Secret 调用 `POST https://open.feishu.cn/callback/ws/endpoint` 获取连接地址，并保持 WebSocket 长连接；日志出现“飞书事件长连接已建立”即成功。服务端只需能访问 `open.feishu.cn` 及其下发的 `wss` 地址，不需要任何入站端口。
+2. 到飞书开放平台「事件与回调 → 事件配置」把订阅方式改为“使用长连接接收事件”。飞书会检测在线连接，因此必须先完成第 1 步。
+3. 审批事件仍需在页面执行一次“订阅审批事件”；通讯录事件在飞书后台添加即可。
+
+长连接事件与 Webhook 写入同一 durable inbox，处理成功后回执 200；处理失败回执 500 由飞书重投。断线后按飞书下发的心跳与重连参数自动重连。飞书会把每个事件随机投给该应用的任一在线连接，因此同一飞书应用只应有一台服务端启用长连接。
 
 配置覆盖边界如下：
 

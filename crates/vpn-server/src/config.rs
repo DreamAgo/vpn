@@ -3,7 +3,7 @@
 use base64::Engine;
 use std::env;
 use vpn_api_types::peer::ObfsMode;
-use vpn_api_types::system::ObfsNetworkSettings;
+use vpn_api_types::system::{FeishuEventMode, ObfsNetworkSettings};
 use zeroize::Zeroizing;
 
 /// UDP 混淆监听配置。PSK 的 Debug 输出始终脱敏。
@@ -170,20 +170,24 @@ pub struct FeishuApprovalConfig {
     pub max_devices_control_id: Option<String>,
     pub verification_token: Option<String>,
     pub encrypt_key: Option<String>,
+    pub event_mode: FeishuEventMode,
 }
 
 impl FeishuApprovalConfig {
+    /// 长连接模式由飞书鉴权 App 凭据建立通道，不依赖 Webhook 的 Token 与 Encrypt Key。
     pub fn enabled(&self) -> bool {
+        let filled = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
         [
             self.approval_code.as_deref(),
             self.group_control_id.as_deref(),
             self.expiry_control_id.as_deref(),
             self.reason_control_id.as_deref(),
-            self.verification_token.as_deref(),
-            self.encrypt_key.as_deref(),
         ]
         .into_iter()
-        .all(|value| value.is_some_and(|value| !value.trim().is_empty()))
+        .all(filled)
+            && (self.event_mode == FeishuEventMode::LongConnection
+                || (filled(self.verification_token.as_deref())
+                    && filled(self.encrypt_key.as_deref())))
     }
 }
 
@@ -193,6 +197,7 @@ impl std::fmt::Debug for FeishuApprovalConfig {
             .debug_struct("FeishuApprovalConfig")
             .field("enabled", &self.enabled())
             .field("approval_code", &self.approval_code)
+            .field("event_mode", &self.event_mode)
             .finish_non_exhaustive()
     }
 }
@@ -360,6 +365,12 @@ impl ServerConfig {
                 env::var("VPN_FEISHU_APPROVAL_VERIFICATION_TOKEN").ok(),
             ),
             encrypt_key: optional_non_blank(env::var("VPN_FEISHU_APPROVAL_ENCRYPT_KEY").ok()),
+            event_mode: match optional_non_blank(env::var("VPN_FEISHU_EVENT_MODE").ok()) {
+                None => FeishuEventMode::Webhook,
+                Some(raw) => FeishuEventMode::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!("VPN_FEISHU_EVENT_MODE 只能是 webhook 或 long_connection")
+                })?,
+            },
         };
         Ok(Self {
             bind_addr,
