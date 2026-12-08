@@ -76,7 +76,7 @@ async fn promote(force: bool) -> anyhow::Result<()> {
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://./dev.db?mode=rwc".to_string());
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect(&database_url)
+        .connect_with(controller_ha::database_options(&database_url)?)
         .await
         .with_context(|| format!("连接数据库 {database_url} 失败"))?;
     sqlx::migrate!("../../migrations")
@@ -117,11 +117,20 @@ async fn run(
 
     // 初始化数据库 + migrations
     std::fs::create_dir_all(&config.data_dir).context("创建数据目录失败")?;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect(&config.database_url)
-        .await
-        .with_context(|| format!("连接数据库 {} 失败", config.database_url))?;
+    let ha = vpn_server::controller_ha::HaConfig::from_env()?;
+    let pool_options = SqlitePoolOptions::new().max_connections(8);
+    let pool = match &ha {
+        // 主备复制要求 WAL；单控制器保持原有连接方式不变。
+        Some(_) => {
+            pool_options
+                .connect_with(vpn_server::controller_ha::database_options(
+                    &config.database_url,
+                )?)
+                .await
+        }
+        None => pool_options.connect(&config.database_url).await,
+    }
+    .with_context(|| format!("连接数据库 {} 失败", config.database_url))?;
     sqlx::migrate!("../../migrations")
         .run(&pool)
         .await
@@ -129,7 +138,7 @@ async fn run(
     tracing::info!("数据库 migration 完成");
 
     // Fence before anything else touches the replicated database.
-    let controller = match vpn_server::controller_ha::HaConfig::from_env()? {
+    let controller = match ha {
         Some(ha) => {
             let probe = vpn_server::controller_ha::HttpPeers::new()?;
             let record = match vpn_server::controller_ha::claim(&pool, &ha, &probe).await {

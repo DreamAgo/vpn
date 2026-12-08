@@ -71,12 +71,44 @@
 6. **Litestream：**
    - 主机安装 Litestream v0.3.x，使用 `litestream.primary.yml` 并 `systemctl enable --now litestream`；
    - 备机创建 `litestream` 用户和 `/var/lib/vpn-replica`，并授权主机的 SSH 公钥；
-   - Litestream 依赖 WAL 模式，sqlx 默认已开启。
+   - Litestream 依赖 WAL 模式。现有单控制器数据库通常是回滚日志模式（`journal_mode=delete`）。设置 `VPN_CONTROLLER_NODE_ID` 后，控制器以 WAL 模式打开数据库并持久切换，所以要**先按第 7 步重启主机，再启动 Litestream**。
+   - 切到 WAL 后，停服备份要同时复制 `vpn.db`、`vpn.db-wal`、`vpn.db-shm`（正常停止时会合并回主文件）。管理后台的备份导出不受影响。
 7. **首次启动：** 主机重启 `vpn-server` 后，日志出现"控制器以活动身份启动"（代际 1）。之后用 `curl https://<主>/api/v1/controller/status` 确认响应 `active: true`。备机此时不启动服务。
 8. **客户端：** 新版客户端在下一次请求时学习全部控制地址：
    - CLI 和桌面端保存在凭据存储中，与登录的服务器绑定，登出时清除；
    - Android 保存在会话中。
    - 客户端只认登录时填写的地址，以及该地址响应头下发的地址。
+
+### 备机与网关同机
+
+备机可以放在已经运行某台网关代理的机器上（例如网关 `east` 所在主机），但两者不能同时运行：
+
+- 控制器的内置网关和网关代理使用同一个 VPN 子网；
+- 两者都需要 WireGuard 数据端口和探测端口；
+- 网关代理到控制器的互联隧道两端会落在同一个网络命名空间里。
+
+做法是提升时停掉这台网关，由控制器的内置网关接替：
+
+- 提升时设置 `STOP_UNITS="vpn-gateway-east wg-quick@wg-cluster"`，并且 `TRANSIT_IFACES` 中**不包含**这台网关的互联接口；
+- 备机的数据端口、探测端口、接口名可以沿用原主的设置，前提是和这台网关的端口不冲突；`VPN_NODE_*_ENDPOINT` 填本机公网地址；
+- 切换期间这台网关显示"未就绪"，原来授权使用它的设备回落到其他网关。若启用了网关主节点选举且它是默认网关，会自动切走；未启用时，请在后台把默认网关改为内置网关。
+
+### 入口代理同时代理两台控制器
+
+如果客户端经同一个反向代理访问控制器（例如 Caddy），可以让代理按顺序转发到两台控制器。这样切换后客户端地址不变，旧客户端也能自动跟随：
+
+```caddyfile
+reverse_proxy <原主>:<端口> 127.0.0.1:8080 {
+    lb_policy first
+    fail_duration 10s
+    health_uri /health
+    health_interval 5s
+}
+```
+
+备机未提升时不监听端口，代理只会转发到原主；原主带旧库恢复后会拒绝启动，不会抢回流量。代理本身仍是单点，见"已知限制"。
+
+两台控制器互查状态（`VPN_CONTROLLER_PEERS`）和 Litestream 复制都可以走已有的 SSH 隧道，不必新开公网端口。
 
 ## 切换流程（原主故障）
 

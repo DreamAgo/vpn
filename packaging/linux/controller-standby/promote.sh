@@ -8,12 +8,15 @@
 #   ENV_FILE        vpn-server 环境文件，默认 /etc/vpn-server/vpn-server.env
 #   REPLICA         Litestream 副本地址，默认 file:///var/lib/vpn-replica/vpn.db
 #   TRANSIT_IFACES  需要接管的网关互联接口，空格分隔，例如 "wg-east wg-west"
+#   STOP_UNITS      提升前停止并禁用的本机服务，空格分隔。备机与某台网关同机时，
+#                   填该网关代理及其互联接口，例如 "vpn-gateway-east wg-quick@wg-cluster"
 #   SKIP_RESTORE=1  数据库已手工恢复时跳过恢复步骤
 set -eu
 
 ENV_FILE=${ENV_FILE:-/etc/vpn-server/vpn-server.env}
 REPLICA=${REPLICA:-file:///var/lib/vpn-replica/vpn.db}
 TRANSIT_IFACES=${TRANSIT_IFACES:-}
+STOP_UNITS=${STOP_UNITS:-}
 FORCE=
 case "${1:-}" in
   "") ;;
@@ -52,6 +55,11 @@ fi
 
 # 写入新的活动控制器记录（代际 +1）。原主仍在服务时此步会拒绝。
 runuser -u "$owner" -- /usr/bin/vpn-server promote $FORCE
+
+# 同机网关代理与控制器内置网关共用 VPN 子网和端口，必须先停掉。
+for unit in $STOP_UNITS; do
+  systemctl disable --now "$unit"
+done
 
 # 拉起网关互联：本机使用与原主相同的互联私钥并主动握手，网关的 WireGuard 会漫游到本机。
 for iface in $TRANSIT_IFACES; do

@@ -127,6 +127,18 @@ async fn store(pool: &SqlitePool, record: &ActiveRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Connection options for a replicated controller database. Litestream ships
+/// the WAL, so the database must be in WAL mode (existing single-controller
+/// databases may still use the rollback journal). WAL is persistent: the
+/// standby restored from the replica stays in WAL mode.
+pub fn database_options(url: &str) -> anyhow::Result<sqlx::sqlite::SqliteConnectOptions> {
+    use std::str::FromStr;
+    Ok(sqlx::sqlite::SqliteConnectOptions::from_str(url)
+        .with_context(|| format!("数据库地址无效：{url}"))?
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5)))
+}
+
 /// Reachable peers' status. Unreachable peers are skipped: with manual
 /// promotion the operator is responsible for stopping a failed primary.
 pub trait PeerProbe {
@@ -484,6 +496,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(peer.epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn replicated_database_is_switched_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("vpn.db").display());
+        // An existing single-controller database uses the rollback journal.
+        let legacy = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=DELETE")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        legacy.close().await;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(database_options(&url).unwrap())
+            .await
+            .unwrap();
+        pool.close().await;
+        let reopened = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
     }
 
     #[test]
