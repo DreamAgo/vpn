@@ -12,8 +12,8 @@ use vpn_core::AppError;
 use crate::{
     auth::{CurrentUser, RequireAdmin},
     cluster::{
-        Candidates, Cluster, Device, DeviceUpdate, Gateway, GatewayQualityReport, SyncRequest,
-        SyncResponse,
+        Candidates, Cluster, Device, DeviceUpdate, ElectionUpdate, ElectionView, Gateway,
+        GatewayQualityReport, SyncRequest, SyncResponse,
     },
     error::ApiError,
     services::client_update_service::ClientUpdateService,
@@ -161,6 +161,31 @@ pub async fn set_default(
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     cluster(&state)?.set_default(&body.gateway_id).await?;
     Ok(success(&state, ()))
+}
+
+pub async fn election(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<ApiResponse<ElectionView>>, ApiError> {
+    Ok(success(&state, cluster(&state)?.election().await?))
+}
+
+pub async fn update_election(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+    Json(body): Json<ElectionUpdate>,
+) -> Result<Json<ApiResponse<ElectionView>>, ApiError> {
+    Ok(success(
+        &state,
+        cluster(&state)?.update_election(body).await?,
+    ))
+}
+
+pub async fn resume_election(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<ApiResponse<ElectionView>>, ApiError> {
+    Ok(success(&state, cluster(&state)?.resume_election().await?))
 }
 
 pub async fn device(

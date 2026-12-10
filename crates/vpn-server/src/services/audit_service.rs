@@ -213,6 +213,8 @@ pub fn infer_action(method: &str, path: &str) -> String {
     let p = path.trim_end_matches('/');
     match (m.as_str(), p) {
         ("PUT", "/api/v1/admin/cluster/default") => "cluster.default.update".into(),
+        ("PUT", "/api/v1/admin/cluster/election") => "cluster.election.update".into(),
+        ("DELETE", "/api/v1/admin/cluster/election/manual") => "cluster.election.resume".into(),
         ("PUT", path) if path.starts_with("/api/v1/admin/cluster/devices/") => {
             "cluster.device.update".into()
         }

@@ -21,7 +21,47 @@ export interface DeviceGatewayState extends DeviceGatewayPolicy {
   confirmedRevision: number | null;
 }
 
+export type ElectionReason = 'leader_down' | 'failback' | 'manual';
+
+export interface ElectionNode {
+  id: string;
+  name: string;
+  isLeader: boolean;
+  priority: number;
+  healthy: boolean;
+  ready: boolean;
+  probeOk: boolean | null;
+  changedAt: number;
+}
+
+export interface ClusterElection {
+  enabled: boolean;
+  failback: boolean;
+  udpProbe: boolean;
+  leaderId: string;
+  manualLeaderId: string | null;
+  deciding: boolean;
+  lastEvent: { at: number; from: string; to: string; reason: ElectionReason } | null;
+  nodes: ElectionNode[];
+  timing: {
+    checkIntervalMs: number;
+    downAfterChecks: number;
+    upAfterChecks: number;
+    startupGraceMs: number;
+    minHoldMs: number;
+    failbackStableMs: number;
+  };
+}
+
+export interface ElectionSettings {
+  enabled: boolean;
+  failback: boolean;
+  udpProbe: boolean;
+  priorities: { gatewayId: string; priority: number }[];
+}
+
 export const clusterGatewaysQueryKey = ['cluster-gateways'] as const;
+export const clusterElectionQueryKey = ['cluster-election'] as const;
 
 export const clusterApi = {
   async listGateways(): Promise<ClusterGateway[] | null> {
@@ -36,6 +76,21 @@ export const clusterApi = {
 
   async setDefaultGateway(gatewayId: string): Promise<void> {
     await http.put('/admin/cluster/default', { gatewayId });
+  },
+
+  async getElection(): Promise<ClusterElection> {
+    const res = await http.get<ClusterElection>('/admin/cluster/election');
+    return res.data;
+  },
+
+  async updateElection(settings: ElectionSettings): Promise<ClusterElection> {
+    const res = await http.put<ClusterElection>('/admin/cluster/election', settings);
+    return res.data;
+  },
+
+  async resumeElection(): Promise<ClusterElection> {
+    const res = await http.delete<ClusterElection>('/admin/cluster/election/manual');
+    return res.data;
   },
 
   async getDeviceGateway(peerId: string): Promise<DeviceGatewayState> {

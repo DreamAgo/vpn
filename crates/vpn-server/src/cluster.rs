@@ -21,6 +21,7 @@ use vpn_api_types::peer::{
 use vpn_core::{AppError, Result};
 
 use crate::{
+    cluster_election::{self, Election, Observation, Reason},
     cluster_transit::{clear_controller_fence, RouteLease, Transit, TransitLink},
     middleware::audit_context,
     repositories::peer_repo_sqlite::PeerRow,
@@ -176,9 +177,10 @@ impl ClusterConfig {
                 .map_err(db)?;
             sqlx::query("UPDATE cluster_devices SET target_gateway_id=NULL,confirmed_gateway_id=NULL,confirmed_revision=NULL,revision=revision+1")
                 .execute(&mut *tx).await.map_err(db)?;
-            sqlx::query("DELETE FROM system_config WHERE key IN (?,?)")
+            sqlx::query("DELETE FROM system_config WHERE key IN (?,?,?)")
                 .bind(TOPOLOGY_CONFIG_KEY)
                 .bind(DEFAULT_CONFIG_KEY)
+                .bind(cluster_election::SETTINGS_KEY)
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
@@ -420,12 +422,60 @@ struct GatewayStatus {
     confirmed_revision: Option<i64>,
 }
 
-#[derive(Default)]
 struct Runtime {
     agents: HashMap<String, Agent>,
     fences: HashMap<String, Instant>,
     quality: HashMap<String, GatewayQuality>,
     resume_agents_after: Option<Instant>,
+    election: Election,
+}
+
+#[derive(Serialize)]
+pub struct ElectionNode {
+    name: String,
+    is_leader: bool,
+    #[serde(flatten)]
+    status: cluster_election::NodeStatus,
+}
+
+#[derive(Serialize)]
+pub struct ElectionTiming {
+    check_interval_ms: u64,
+    down_after_checks: u32,
+    up_after_checks: u32,
+    startup_grace_ms: u64,
+    min_hold_ms: u64,
+    failback_stable_ms: u64,
+}
+
+/// Admin view of the elected default gateway and every node's health.
+#[derive(Serialize)]
+pub struct ElectionView {
+    enabled: bool,
+    failback: bool,
+    udp_probe: bool,
+    leader_id: String,
+    manual_leader_id: Option<String>,
+    /// False while disabled or during the startup grace period.
+    deciding: bool,
+    last_event: Option<cluster_election::Event>,
+    nodes: Vec<ElectionNode>,
+    timing: ElectionTiming,
+}
+
+#[derive(Deserialize)]
+pub struct GatewayPriority {
+    gateway_id: String,
+    priority: u16,
+}
+
+#[derive(Deserialize)]
+pub struct ElectionUpdate {
+    enabled: bool,
+    failback: bool,
+    udp_probe: bool,
+    #[serde(default)]
+    priorities: Vec<GatewayPriority>,
 }
 
 pub struct Cluster {
@@ -482,6 +532,39 @@ fn unavailable() -> AppError {
     AppError::Conflict("目标网关暂不可用或正在等待旧网关停止转发，请重试".into())
 }
 
+async fn load_election_settings(pool: &SqlitePool) -> Result<cluster_election::Settings> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM system_config WHERE key=?")
+        .bind(cluster_election::SETTINGS_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(db)?;
+    // A damaged row must never keep the controller from starting: fall back
+    // to the pre-election behaviour (manual default gateway only).
+    Ok(raw
+        .and_then(|json| {
+            serde_json::from_str(&json)
+                .inspect_err(|_| tracing::error!("集群主节点选举配置无法读取，已按关闭处理"))
+                .ok()
+        })
+        .unwrap_or_default())
+}
+
+async fn save_election_settings(
+    tx: &mut sqlx::SqliteConnection,
+    settings: &cluster_election::Settings,
+) -> Result<()> {
+    let json =
+        serde_json::to_string(settings).map_err(|error| AppError::Internal(Box::new(error)))?;
+    sqlx::query("INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+        .bind(cluster_election::SETTINGS_KEY)
+        .bind(json)
+        .bind(now_ms())
+        .execute(tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
 fn routes(peer: &PeerRow) -> Vec<String> {
     peer.routed_subnets
         .split(',')
@@ -527,13 +610,22 @@ impl Cluster {
             .await
             .map_err(db)?;
         let quarantine_until = Instant::now() + Duration::from_millis(LEASE_MS as u64);
+        let mut settings = load_election_settings(&pool).await?;
+        settings.retain_known(|id| id == BUILTIN || config.gateways.contains_key(id));
+        let election = Election::new(
+            settings,
+            std::iter::once(BUILTIN.to_owned()).chain(config.gateways.keys().cloned()),
+            Instant::now(),
+        );
         let runtime = Runtime {
             resume_agents_after: (!vpn_ips.is_empty()).then_some(quarantine_until),
             fences: vpn_ips
                 .into_iter()
                 .map(|ip| (ip, quarantine_until))
                 .collect(),
-            ..Runtime::default()
+            agents: HashMap::new(),
+            quality: HashMap::new(),
+            election,
         };
         let cluster = Arc::new(Self {
             traffic: Arc::new(crate::services::traffic_service::TrafficService::new(
@@ -612,14 +704,37 @@ impl Cluster {
     }
 
     pub async fn set_default(&self, id: &str) -> Result<()> {
-        let runtime = self.runtime.lock().await;
+        let mut runtime = self.runtime.lock().await;
         if !self.has_gateway(id) || !Self::ready(&runtime, id) {
             return Err(unavailable());
         }
+        // While election runs, a manual choice holds until that gateway fails
+        // or the administrator resumes automatic selection.
+        let mut settings = runtime.election.settings.clone();
+        if settings.enabled {
+            settings.manual_leader = Some(id.to_owned());
+        }
+        self.write_default(&mut runtime, id, settings, Reason::Manual)
+            .await
+    }
+
+    /// Persist a new default gateway (and election settings) atomically, then
+    /// re-fence transit routes. Devices only authorized through the former
+    /// default lose that authorization in the same transaction.
+    async fn write_default(
+        &self,
+        runtime: &mut Runtime,
+        id: &str,
+        settings: cluster_election::Settings,
+        reason: Reason,
+    ) -> Result<()> {
         let before = self.default_gateway().await?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         sqlx::query("INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
             .bind(DEFAULT_CONFIG_KEY).bind(id).bind(now_ms()).execute(&mut *tx).await.map_err(db)?;
+        if settings != runtime.election.settings {
+            save_election_settings(&mut tx, &settings).await?;
+        }
         if before != id {
             // An explicit target that was only authorized by the former default
             // must not survive a default change.
@@ -630,10 +745,201 @@ impl Cluster {
                 .await
                 .map_err(db)?;
         }
-        audit_context::record(&mut tx, "cluster.default_gateway", before.into(), id.into()).await?;
+        audit_context::record(
+            &mut tx,
+            "cluster.default_gateway",
+            before.clone().into(),
+            id.into(),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         audit_context::committed();
+        runtime.election.settings = settings;
+        if before != id {
+            runtime
+                .election
+                .switched(&before, id, reason, Instant::now());
+        }
         self.refresh_transit().await
+    }
+
+    pub async fn election(&self) -> Result<ElectionView> {
+        let runtime = self.runtime.lock().await;
+        let leader = self.default_gateway().await?;
+        let election = &runtime.election;
+        let names: HashMap<_, _> = self.traffic_sources().into_iter().collect();
+        Ok(ElectionView {
+            enabled: election.settings.enabled,
+            failback: election.settings.failback,
+            udp_probe: election.settings.udp_probe,
+            manual_leader_id: election.settings.manual_leader.clone(),
+            deciding: election.deciding(Instant::now()),
+            last_event: election.last_event().cloned(),
+            nodes: election
+                .nodes()
+                .into_iter()
+                .map(|status| ElectionNode {
+                    name: names.get(&status.id).cloned().unwrap_or_default(),
+                    is_leader: status.id == leader,
+                    status,
+                })
+                .collect(),
+            leader_id: leader,
+            timing: ElectionTiming {
+                check_interval_ms: cluster_election::CHECK_INTERVAL.as_millis() as u64,
+                down_after_checks: cluster_election::DOWN_AFTER,
+                up_after_checks: cluster_election::UP_AFTER,
+                startup_grace_ms: cluster_election::STARTUP_GRACE.as_millis() as u64,
+                min_hold_ms: cluster_election::MIN_HOLD.as_millis() as u64,
+                failback_stable_ms: cluster_election::FAILBACK_STABLE.as_millis() as u64,
+            },
+        })
+    }
+
+    pub async fn update_election(&self, input: ElectionUpdate) -> Result<ElectionView> {
+        {
+            let mut runtime = self.runtime.lock().await;
+            let mut priorities = BTreeMap::new();
+            for item in input.priorities {
+                if !self.has_gateway(&item.gateway_id) {
+                    return Err(AppError::Validation(format!(
+                        "未知网关：{}",
+                        item.gateway_id
+                    )));
+                }
+                if item.priority > cluster_election::MAX_PRIORITY
+                    || priorities.insert(item.gateway_id, item.priority).is_some()
+                {
+                    return Err(AppError::Validation(format!(
+                        "网关优先级必须在 0–{} 且不能重复",
+                        cluster_election::MAX_PRIORITY
+                    )));
+                }
+            }
+            // Default priorities are implicit, so the stored form stays stable.
+            priorities.retain(|_, priority| *priority != cluster_election::DEFAULT_PRIORITY);
+            let before = runtime.election.settings.clone();
+            let after = cluster_election::Settings {
+                enabled: input.enabled,
+                failback: input.failback,
+                udp_probe: input.udp_probe,
+                priorities,
+                manual_leader: before.manual_leader.clone().filter(|_| input.enabled),
+            };
+            self.store_election(&mut runtime, before, after).await?;
+        }
+        self.election().await
+    }
+
+    /// Clear a manual pin so the next check elects by priority again.
+    pub async fn resume_election(&self) -> Result<ElectionView> {
+        {
+            let mut runtime = self.runtime.lock().await;
+            let before = runtime.election.settings.clone();
+            let after = cluster_election::Settings {
+                manual_leader: None,
+                ..before.clone()
+            };
+            self.store_election(&mut runtime, before, after).await?;
+        }
+        self.election().await
+    }
+
+    async fn store_election(
+        &self,
+        runtime: &mut Runtime,
+        before: cluster_election::Settings,
+        after: cluster_election::Settings,
+    ) -> Result<()> {
+        if before == after {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        save_election_settings(&mut tx, &after).await?;
+        audit_context::record(
+            &mut tx,
+            "cluster.election",
+            serde_json::to_value(&before).map_err(|error| AppError::Internal(Box::new(error)))?,
+            serde_json::to_value(&after).map_err(|error| AppError::Internal(Box::new(error)))?,
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        audit_context::committed();
+        runtime.election.settings = after;
+        Ok(())
+    }
+
+    /// One election round. `probes` holds the controller's UDP probe result
+    /// per remote gateway (absent when probing is disabled).
+    pub async fn election_tick(&self, probes: &HashMap<String, bool>, now: Instant) -> Result<()> {
+        let mut runtime = self.runtime.lock().await;
+        let ids: Vec<String> = std::iter::once(BUILTIN.to_owned())
+            .chain(self.config.gateways.keys().cloned())
+            .collect();
+        let use_probes = runtime.election.settings.udp_probe;
+        let current = self.default_gateway().await?;
+        let mut leader_failed = false;
+        for id in &ids {
+            // The controller itself serves the built-in gateway: if it is not
+            // running there is nobody left to elect anything.
+            let observation = Observation {
+                ready: Self::ready(&runtime, id),
+                probe: (use_probes && id != BUILTIN)
+                    .then(|| probes.get(id).copied())
+                    .flatten(),
+            };
+            if runtime.election.observe(id, observation, now) {
+                if runtime.election.healthy(id) {
+                    tracing::info!(gateway = %id, "集群网关恢复健康");
+                } else {
+                    leader_failed |= *id == current;
+                    tracing::warn!(gateway = %id, ready = observation.ready, probe = ?observation.probe, "集群网关判定为故障");
+                }
+            }
+        }
+        let Some(switch) = runtime.election.decide(&current, now) else {
+            if leader_failed && runtime.election.deciding(now) {
+                tracing::warn!(gateway = %current, "默认网关故障，但没有可接替的健康网关");
+            }
+            return Ok(());
+        };
+        if !Self::ready(&runtime, &switch.to) {
+            return Ok(());
+        }
+        let mut settings = runtime.election.settings.clone();
+        if switch.reason == Reason::LeaderDown {
+            settings.manual_leader = None;
+        }
+        tracing::warn!(from = %current, to = %switch.to, reason = ?switch.reason, "集群默认网关自动切换");
+        let context = audit_context::AuditContext {
+            entry: crate::repositories::AuditLogEntry {
+                username: Some("system".into()),
+                action: switch.reason.audit_action().into(),
+                resource: "cluster.default_gateway".into(),
+                ..Default::default()
+            },
+            request_id: uuid::Uuid::now_v7().to_string(),
+            committed: Arc::default(),
+        };
+        audit_context::CONTEXT
+            .scope(
+                context,
+                self.write_default(&mut runtime, &switch.to, settings, switch.reason),
+            )
+            .await
+    }
+
+    async fn probe_targets(&self) -> Vec<(String, String)> {
+        let runtime = self.runtime.lock().await;
+        let settings = &runtime.election.settings;
+        if !settings.enabled || !settings.udp_probe {
+            return Vec::new();
+        }
+        self.config
+            .gateways
+            .values()
+            .map(|node| (node.id.clone(), node.probe_endpoint.clone()))
+            .collect()
     }
 
     async fn peer_by_key(&self, user: &str, key: &str) -> Result<PeerRow> {
@@ -1426,18 +1732,30 @@ impl Cluster {
 
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut ticker = tokio::time::interval(cluster_election::CHECK_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let mut runtime = self.runtime.lock().await;
-                runtime
-                    .fences
-                    .retain(|_, deadline| *deadline > Instant::now());
-                runtime
-                    .quality
-                    .retain(|_, report| report.received.elapsed() < QUALITY_TTL);
-                if let Err(error) = self.refresh_transit().await {
-                    tracing::error!(%error, "集群互联路由同步失败");
+                // Probe without holding the runtime lock: it may take ~1.5 s.
+                let mut probes = tokio::task::JoinSet::new();
+                for (id, endpoint) in self.probe_targets().await {
+                    probes.spawn(async move { (id, cluster_election::probe(endpoint).await) });
+                }
+                let probes: HashMap<_, _> = probes.join_all().await.into_iter().collect();
+                {
+                    let mut runtime = self.runtime.lock().await;
+                    runtime
+                        .fences
+                        .retain(|_, deadline| *deadline > Instant::now());
+                    runtime
+                        .quality
+                        .retain(|_, report| report.received.elapsed() < QUALITY_TTL);
+                    if let Err(error) = self.refresh_transit().await {
+                        tracing::error!(%error, "集群互联路由同步失败");
+                    }
+                }
+                if let Err(error) = self.election_tick(&probes, Instant::now()).await {
+                    tracing::error!(%error, "集群主节点选举失败");
                 }
             }
         });
@@ -1458,6 +1776,12 @@ mod tests {
     const SECRET_B: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     async fn fixture() -> Cluster {
+        fixture_with(&[]).await
+    }
+
+    /// `extra` adds remote gateways besides "edge"; gateway `i` uses
+    /// WireGuard key byte `43 + i` and token `extra_token(i)`.
+    async fn fixture_with(extra: &[&str]) -> Cluster {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -1487,8 +1811,26 @@ mod tests {
             transit_peer_ip: "172.30.0.2".parse().unwrap(),
             transport: None,
         };
+        let mut gateways: BTreeMap<_, _> = [(gateway.id.clone(), gateway)].into();
+        for (index, id) in extra.iter().enumerate() {
+            gateways.insert(
+                (*id).to_owned(),
+                RemoteGateway {
+                    id: (*id).into(),
+                    name: id.to_uppercase(),
+                    token: zeroize::Zeroizing::new(extra_token(index)),
+                    server_public_key: STANDARD.encode([43 + index as u8; 32]),
+                    server_endpoint: format!("{id}.example.com:51820"),
+                    probe_endpoint: format!("{id}.example.com:47359"),
+                    transit_interface: format!("transit{}", index + 1),
+                    transit_local_ip: Ipv4Addr::new(172, 31, index as u8, 1),
+                    transit_peer_ip: Ipv4Addr::new(172, 31, index as u8, 2),
+                    transport: None,
+                },
+            );
+        }
         let config = ClusterConfig {
-            gateways: [(gateway.id.clone(), gateway)].into(),
+            gateways,
             probe_endpoint: "local.example.com:47359".into(),
             probe_bind: "127.0.0.1:0".parse().unwrap(),
         };
@@ -1941,5 +2283,359 @@ mod tests {
             .unwrap()
             .into_iter()
             .any(|gateway| gateway.id == "edge" && !gateway.ready));
+    }
+
+    fn extra_token(index: usize) -> String {
+        format!("{:0>64x}", index + 1)
+    }
+
+    /// Bring a remote agent to the ready state exactly like the real agent:
+    /// the second sync acknowledges the epoch issued by the first one.
+    async fn sync_ready(cluster: &Cluster, id: &str, token: &str, key: u8) -> SyncResponse {
+        let mut sync = request(None);
+        sync.server_public_key = STANDARD.encode([key; 32]);
+        let first = cluster.sync(id, token, sync).await.unwrap();
+        let mut sync = request(Some(first.epoch));
+        sync.server_public_key = STANDARD.encode([key; 32]);
+        cluster.sync(id, token, sync).await.unwrap()
+    }
+
+    async fn two_gateway_cluster() -> Cluster {
+        let cluster = fixture_with(&["west"]).await;
+        sync_ready(&cluster, "edge", TOKEN, 42).await;
+        sync_ready(&cluster, "west", &extra_token(0), 43).await;
+        cluster
+    }
+
+    /// The agent process died: its readiness is gone and the controller can
+    /// no longer reach the public probe.
+    async fn kill_agent(cluster: &Cluster, id: &str) {
+        cluster.runtime.lock().await.agents.remove(id);
+    }
+
+    async fn enable_election(cluster: &Cluster, priorities: &[(&str, u16)], udp_probe: bool) {
+        cluster
+            .update_election(ElectionUpdate {
+                enabled: true,
+                failback: true,
+                udp_probe,
+                priorities: priorities
+                    .iter()
+                    .map(|(id, priority)| GatewayPriority {
+                        gateway_id: (*id).into(),
+                        priority: *priority,
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn probes(results: &[(&str, bool)]) -> HashMap<String, bool> {
+        results
+            .iter()
+            .map(|(id, ok)| ((*id).to_owned(), *ok))
+            .collect()
+    }
+
+    /// Run `rounds` checks starting at `at`, returning the time after the last one.
+    async fn run_checks(
+        cluster: &Cluster,
+        at: Instant,
+        rounds: u32,
+        results: &[(&str, bool)],
+    ) -> Instant {
+        let probes = probes(results);
+        let mut now = at;
+        for _ in 0..rounds {
+            now += cluster_election::CHECK_INTERVAL;
+            cluster.election_tick(&probes, now).await.unwrap();
+        }
+        now
+    }
+
+    async fn audit_actions(cluster: &Cluster) -> Vec<String> {
+        sqlx::query_scalar("SELECT action FROM audit_logs ORDER BY created_at, rowid")
+            .fetch_all(&cluster.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn expire_remote_leases(cluster: &Cluster) {
+        sqlx::query("UPDATE cluster_remote_leases SET issued_until=0")
+            .execute(&cluster.pool)
+            .await
+            .unwrap();
+        cluster.runtime.lock().await.fences.clear();
+    }
+
+    #[tokio::test]
+    async fn leader_failure_elects_the_best_healthy_gateway_and_moves_devices() {
+        let cluster = two_gateway_cluster().await;
+        cluster.set_default("edge").await.unwrap();
+        enable_election(&cluster, &[("edge", 300), ("west", 200)], true).await;
+        let legacy = registration("Legacy", 7);
+        let modern = registration("Modern", 8);
+        let legacy_config = cluster.register("user", &legacy, None).await.unwrap();
+        assert_eq!(legacy_config.server_endpoint, "edge.example.com:51820");
+        cluster
+            .register("user", &modern, Some(SECRET_A))
+            .await
+            .unwrap();
+        let issued = cluster.sync("edge", TOKEN, request(None)).await.unwrap();
+        assert_eq!(issued.peers.len(), 2);
+        let revision = cluster
+            .candidates("user", &modern.wg_public_key, Some(SECRET_A))
+            .await
+            .unwrap()
+            .revision;
+
+        let start = Instant::now() + cluster_election::STARTUP_GRACE;
+        let healthy = [("edge", true), ("west", true)];
+        let now = run_checks(&cluster, start, 3, &healthy).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "edge");
+
+        kill_agent(&cluster, "edge").await;
+        let down = [("edge", false), ("west", true)];
+        let now = run_checks(&cluster, now, cluster_election::DOWN_AFTER - 1, &down).await;
+        assert_eq!(
+            cluster.default_gateway().await.unwrap(),
+            "edge",
+            "below threshold"
+        );
+        run_checks(&cluster, now, 1, &down).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "west");
+        assert!(audit_actions(&cluster)
+            .await
+            .contains(&"cluster.failover".to_owned()));
+        let view = cluster.election().await.unwrap();
+        assert_eq!(view.leader_id, "west");
+        let event = view.last_event.unwrap();
+        assert_eq!(
+            (event.from.as_str(), event.reason),
+            ("edge", Reason::LeaderDown)
+        );
+        assert!(view
+            .nodes
+            .iter()
+            .any(|node| node.status.id == "edge" && !node.status.healthy));
+
+        // Devices learn the new leader through the existing protocol.
+        let legacy_peer = cluster
+            .peer_by_key("user", &legacy.wg_public_key)
+            .await
+            .unwrap();
+        assert!(matches!(
+            cluster.heartbeat(&legacy_peer, None).await,
+            Err(AppError::NoAccessReason(_))
+        ));
+        let candidates = cluster
+            .candidates("user", &modern.wg_public_key, Some(SECRET_A))
+            .await
+            .unwrap();
+        assert_eq!(candidates.default_gateway_id, "west");
+        assert!(candidates.revision > revision);
+        assert_eq!(
+            candidates
+                .gateways
+                .iter()
+                .map(|gateway| gateway.id.as_str())
+                .collect::<Vec<_>>(),
+            ["west"]
+        );
+
+        // A partitioned former leader is fenced: should its agent reappear it
+        // gets no leases for devices it is no longer authorized to serve.
+        let fenced = sync_ready(&cluster, "edge", TOKEN, 42).await;
+        assert!(fenced.peers.is_empty());
+
+        // Once the old lease has drained, devices re-attach to the new leader
+        // with the same VPN address.
+        expire_remote_leases(&cluster).await;
+        let moved = cluster.register("user", &legacy, None).await.unwrap();
+        assert_eq!(moved.server_endpoint, "west.example.com:51820");
+        assert_eq!(moved.vpn_ip, legacy_config.vpn_ip);
+        let connected = cluster
+            .connect(
+                "user",
+                &modern.wg_public_key,
+                Some(SECRET_A),
+                "west",
+                candidates.revision,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(connected.server_endpoint, "west.example.com:51820");
+        let west = sync_ready(&cluster, "west", &extra_token(0), 43).await;
+        assert_eq!(west.peers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn recovered_primary_fails_back_after_it_is_stable() {
+        let cluster = two_gateway_cluster().await;
+        cluster.set_default("edge").await.unwrap();
+        enable_election(&cluster, &[("edge", 300), ("west", 200)], true).await;
+        let start = Instant::now() + cluster_election::STARTUP_GRACE;
+        kill_agent(&cluster, "edge").await;
+        let down = [("edge", false), ("west", true)];
+        let now = run_checks(&cluster, start, cluster_election::DOWN_AFTER, &down).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "west");
+
+        sync_ready(&cluster, "edge", TOKEN, 42).await;
+        let healthy = [("edge", true), ("west", true)];
+        let now = run_checks(&cluster, now, cluster_election::UP_AFTER, &healthy).await;
+        let recovered = now;
+        let checks = (cluster_election::FAILBACK_STABLE.as_secs()
+            / cluster_election::CHECK_INTERVAL.as_secs()) as u32;
+        let now = run_checks(&cluster, now, checks - 1, &healthy).await;
+        assert!(now - recovered < cluster_election::FAILBACK_STABLE);
+        assert_eq!(cluster.default_gateway().await.unwrap(), "west");
+        run_checks(&cluster, now, 1, &healthy).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "edge");
+        let actions = audit_actions(&cluster).await;
+        assert!(actions.contains(&"cluster.failback".to_owned()));
+        assert_eq!(
+            cluster.election().await.unwrap().last_event.unwrap().reason,
+            Reason::Failback
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_election_keeps_the_configured_default() {
+        let cluster = two_gateway_cluster().await;
+        cluster.set_default("edge").await.unwrap();
+        let view = cluster.election().await.unwrap();
+        assert!(!view.enabled && !view.deciding && view.manual_leader_id.is_none());
+        kill_agent(&cluster, "edge").await;
+        let start = Instant::now() + cluster_election::STARTUP_GRACE;
+        run_checks(&cluster, start, 50, &[("edge", false), ("west", true)]).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "edge");
+        assert!(!audit_actions(&cluster)
+            .await
+            .iter()
+            .any(|action| action.starts_with("cluster.fail")));
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM system_config WHERE key=?")
+                .bind(cluster_election::SETTINGS_KEY)
+                .fetch_optional(&cluster.pool)
+                .await
+                .unwrap();
+        assert!(stored.is_none(), "nothing persisted until an admin opts in");
+    }
+
+    #[tokio::test]
+    async fn public_ingress_partition_triggers_failover_only_when_probing() {
+        // The agent still syncs over its transit link, but clients cannot
+        // reach its public UDP endpoint.
+        let cluster = two_gateway_cluster().await;
+        cluster.set_default("edge").await.unwrap();
+        enable_election(&cluster, &[("edge", 300)], false).await;
+        let unreachable = [("edge", false), ("west", true)];
+        let start = Instant::now() + cluster_election::STARTUP_GRACE;
+        let now = run_checks(&cluster, start, 5, &unreachable).await;
+        assert_eq!(
+            cluster.default_gateway().await.unwrap(),
+            "edge",
+            "probe results are ignored when probing is off"
+        );
+        enable_election(&cluster, &[("edge", 300)], true).await;
+        sync_ready(&cluster, "edge", TOKEN, 42).await;
+        run_checks(&cluster, now, cluster_election::DOWN_AFTER, &unreachable).await;
+        // Equal priorities: the smallest stable ID among healthy gateways.
+        assert_eq!(cluster.default_gateway().await.unwrap(), BUILTIN);
+    }
+
+    #[tokio::test]
+    async fn isolated_controller_falls_back_to_builtin_unless_excluded() {
+        let cluster = two_gateway_cluster().await;
+        cluster.set_default("edge").await.unwrap();
+        enable_election(&cluster, &[(BUILTIN, 0)], true).await;
+        kill_agent(&cluster, "edge").await;
+        kill_agent(&cluster, "west").await;
+        let isolated = [("edge", false), ("west", false)];
+        let start = Instant::now() + cluster_election::STARTUP_GRACE;
+        let now = run_checks(&cluster, start, 10, &isolated).await;
+        assert_eq!(
+            cluster.default_gateway().await.unwrap(),
+            "edge",
+            "no eligible replacement: keep the current leader"
+        );
+        enable_election(&cluster, &[], true).await;
+        run_checks(&cluster, now, 1, &isolated).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), BUILTIN);
+    }
+
+    #[tokio::test]
+    async fn manual_switch_pins_the_leader_until_resumed() {
+        let cluster = two_gateway_cluster().await;
+        enable_election(&cluster, &[("edge", 300)], true).await;
+        cluster.set_default("west").await.unwrap();
+        assert_eq!(
+            cluster
+                .election()
+                .await
+                .unwrap()
+                .manual_leader_id
+                .as_deref(),
+            Some("west")
+        );
+        let healthy = [("edge", true), ("west", true)];
+        let start = Instant::now()
+            + cluster_election::STARTUP_GRACE
+            + cluster_election::FAILBACK_STABLE
+            + cluster_election::MIN_HOLD;
+        // Keep the agents' readiness fresh across synthetic time.
+        sync_ready(&cluster, "edge", TOKEN, 42).await;
+        sync_ready(&cluster, "west", &extra_token(0), 43).await;
+        let now = run_checks(&cluster, start, 5, &healthy).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "west");
+        let view = cluster.resume_election().await.unwrap();
+        assert!(view.manual_leader_id.is_none());
+        run_checks(&cluster, now, 1, &healthy).await;
+        assert_eq!(cluster.default_gateway().await.unwrap(), "edge");
+    }
+
+    #[tokio::test]
+    async fn election_settings_are_validated() {
+        let cluster = two_gateway_cluster().await;
+        let invalid = |gateway_id: &str, priority| ElectionUpdate {
+            enabled: true,
+            failback: true,
+            udp_probe: true,
+            priorities: vec![GatewayPriority {
+                gateway_id: gateway_id.into(),
+                priority,
+            }],
+        };
+        assert!(matches!(
+            cluster.update_election(invalid("ghost", 1)).await,
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            cluster
+                .update_election(invalid("edge", cluster_election::MAX_PRIORITY + 1))
+                .await,
+            Err(AppError::Validation(_))
+        ));
+        let view = cluster.update_election(invalid("edge", 7)).await.unwrap();
+        assert!(view.enabled);
+        assert_eq!(
+            view.nodes
+                .iter()
+                .map(|node| (node.status.id.as_str(), node.status.priority))
+                .collect::<Vec<_>>(),
+            [("edge", 7), (BUILTIN, 100), ("west", 100)]
+        );
+        // Restart: persisted settings survive; a damaged row disables election.
+        let settings = load_election_settings(&cluster.pool).await.unwrap();
+        assert_eq!(settings.priority("edge"), 7);
+        sqlx::query("UPDATE system_config SET value='{' WHERE key=?")
+            .bind(cluster_election::SETTINGS_KEY)
+            .execute(&cluster.pool)
+            .await
+            .unwrap();
+        let damaged = load_election_settings(&cluster.pool).await.unwrap();
+        assert_eq!(damaged, cluster_election::Settings::default());
     }
 }

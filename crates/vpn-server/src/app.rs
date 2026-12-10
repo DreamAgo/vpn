@@ -104,6 +104,14 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::put(handlers::cluster::set_default),
             )
             .route(
+                "/api/v1/admin/cluster/election",
+                get(handlers::cluster::election).put(handlers::cluster::update_election),
+            )
+            .route(
+                "/api/v1/admin/cluster/election/manual",
+                axum::routing::delete(handlers::cluster::resume_election),
+            )
+            .route(
                 "/api/v1/admin/cluster/devices/{id}",
                 get(handlers::cluster::device).put(handlers::cluster::update_device),
             )

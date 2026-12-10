@@ -33,4 +33,6 @@ export const auditActionLabels: Record<string, string> = {
   'subnet.create': '创建子网', 'subnet.update': '更新子网', 'subnet.delete': '删除子网',
   'peer.routes.update': '更新节点路由', 'peer.purge': '清理节点', 'auth.rejected': '认证拒绝',
   'cluster.default.update': '更新集群默认网关', 'cluster.device.update': '更新设备网关设置',
+  'cluster.election.update': '更新主节点选举设置', 'cluster.election.resume': '恢复自动选举',
+  'cluster.failover': '主网关故障自动切换', 'cluster.failback': '主网关恢复自动回切',
 };
