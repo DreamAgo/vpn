@@ -55,6 +55,12 @@ contents:
     file_info:
       mode: 0755
 
+  # === 控制器主备：备机提升脚本（见 docs/controller-standby.md）===
+  - src: ./controller-standby/promote.sh
+    dst: /usr/lib/vpn-server/controller-promote.sh
+    file_info:
+      mode: 0755
+
   # === 默认环境配置（标记为 config，升级不覆盖管理员修改）===
   - src: ./vpn-server.env.example
     dst: /etc/vpn-server/vpn-server.env

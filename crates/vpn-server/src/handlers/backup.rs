@@ -422,7 +422,15 @@ async fn restore_archive(pool: &SqlitePool, archive: &BackupArchive) -> Result<(
         "users",
         "system_config",
     ] {
-        let sql = format!("DELETE FROM {table}");
+        // The active-controller fence belongs to this node, never to the backup.
+        let sql = if table == "system_config" {
+            format!(
+                "DELETE FROM system_config WHERE key<>'{}'",
+                crate::controller_ha::ACTIVE_KEY
+            )
+        } else {
+            format!("DELETE FROM {table}")
+        };
         sqlx::query(&sql)
             .execute(&mut *tx)
             .await
@@ -674,7 +682,10 @@ async fn insert_system_config(
     tx: &mut Transaction<'_, Sqlite>,
     rows: &[SystemConfigRow],
 ) -> Result<(), AppError> {
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|row| row.key != crate::controller_ha::ACTIVE_KEY)
+    {
         sqlx::query("INSERT INTO system_config (key, value, updated_at) VALUES (?1, ?2, ?3)")
             .bind(&row.key)
             .bind(&row.value)
@@ -715,6 +726,38 @@ async fn insert_api_keys(
 #[cfg(test)]
 mod directory_backup_tests {
     use super::*;
+    #[tokio::test]
+    async fn restore_keeps_this_nodes_active_controller_record() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+        let key = crate::controller_ha::ACTIVE_KEY;
+        sqlx::query("INSERT INTO system_config(key,value,updated_at) VALUES(?,?,0)")
+            .bind(key)
+            .bind(r#"{"node_id":"old","epoch":1,"since":0}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let archive = create_backup(&pool).await.unwrap();
+        let live = r#"{"node_id":"new","epoch":2,"since":5}"#;
+        sqlx::query("UPDATE system_config SET value=? WHERE key=?")
+            .bind(live)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        restore_archive(&pool, &archive).await.unwrap();
+        let value: String = sqlx::query_scalar("SELECT value FROM system_config WHERE key=?")
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(value, live);
+    }
+
     #[tokio::test]
     async fn backup_roundtrip_preserves_independent_feishu_restrictions_and_events() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

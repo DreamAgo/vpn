@@ -232,7 +232,10 @@ pub async fn feishu_login(app: tauri::AppHandle, server: String) -> Result<(), S
             let save_result = repo().and_then(|credentials| {
                 credentials
                     .save_login(&server, &login.refresh_token, Some(&username))
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                let origins = api.control_origins();
+                vpn_cli::api::ControlUrlStore::save(&credentials, &origins[0], &origins[1..]);
+                Ok(())
             });
             if let Err(error) = save_result {
                 // 本地持久化失败时撤销刚签发的远端会话，避免遗留孤儿 refresh token。
@@ -300,7 +303,9 @@ pub async fn change_password(current_password: String, new_password: String) -> 
         .refresh_token()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未登录".to_string())?;
-    let api = ApiClient::new(&server).map_err(|e| e.to_string())?;
+    let api = ApiClient::new(&server)
+        .map_err(|e| e.to_string())?
+        .with_control_store(Arc::new(repo));
     api.set_refresh_token(refresh);
     // 先用 refresh 取一个 access token,再改密码。
     api.refresh().await.map_err(|e| e.to_string())?;
@@ -322,7 +327,9 @@ pub async fn my_access_groups() -> Result<Option<Vec<MyAccessGroupDto>>, String>
         .refresh_token()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未登录".to_string())?;
-    let api = ApiClient::new(&server).map_err(|e| e.to_string())?;
+    let api = ApiClient::new(&server)
+        .map_err(|e| e.to_string())?
+        .with_control_store(Arc::new(repo));
     api.set_refresh_token(refresh);
     api.refresh().await.map_err(|e| e.to_string())?;
     api.my_groups().await.map_err(|e| e.to_string())

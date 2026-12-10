@@ -10,6 +10,8 @@ import java.net.HttpURLConnection
 internal class GatewayPending : IOException("VPN 网关切换暂未就绪")
 private class GatewayListMissing : IOException("VPN 网关列表不可用")
 private class AccessGroupsUnsupported : IOException("服务器不支持查询权限组")
+/** 该控制地址暂不可用（入口 502–504，或代际落后的旧主控制器），换下一个地址重试。 */
+private class ControllerUnavailable(message: String) : IOException(message)
 
 class ApiError(val code: Int, message: String) : Exception(message) {
     val fatal: Boolean get() = code in setOf(1002, 1004, 1007, 3002)
@@ -25,6 +27,8 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
     @Volatile var clockSample: JSONObject? = null
         private set
     private var session = vault.read()
+    /** 最近一次成功的控制地址；仅存内存，重启后从主地址开始。 */
+    @Volatile private var activeOrigin: String? = null
     private val commitLock = Any()
     fun cancel() { synchronized(commitLock) { cancelled = true }; connection?.disconnect() }
     private fun save() { synchronized(commitLock) { check(!cancelled) { "操作已取消" }; vault.write(session) } }
@@ -115,6 +119,35 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
     }
     companion object {
         private const val ACCESS_GROUPS = "/auth/me/groups"
+        /** 会话中保存的备用控制地址（不含主地址 server），随账号一起清除。 */
+        internal const val KEY_CONTROL_URLS = "controlUrls"
+        private const val KEY_EPOCH = "controllerEpoch"
+        private const val CONTROL_URLS_HEADER = "X-Vpn-Control-Urls"
+        private const val EPOCH_HEADER = "X-Vpn-Controller-Epoch"
+        internal const val MAX_CONTROL_ORIGINS = 8
+
+        /** 从服务端通告中学习备用地址：同协议降级被拒绝（HTTPS 主地址只接受 HTTPS），去重，总数不超过 8。 */
+        internal fun learnedOrigins(server: String, advertised: Iterable<String>): List<String> {
+            val https = server.startsWith("https://")
+            val origins = mutableListOf(server)
+            for (raw in advertised) {
+                val origin = try { validServer(raw) } catch (_: Exception) { continue }
+                if (origins.size >= MAX_CONTROL_ORIGINS) break
+                if ((!https || origin.startsWith("https://")) && origin !in origins) origins += origin
+            }
+            return origins.drop(1)
+        }
+
+        /** 依次尝试的地址：先用上次成功的，再按配置顺序轮转。 */
+        internal fun attemptOrder(server: String, extras: List<String>, active: String?): List<String> {
+            val origins = listOf(server) + extras.filter { it != server }
+            val start = origins.indexOf(active).coerceAtLeast(0)
+            return origins.indices.map { origins[(start + it) % origins.size] }
+        }
+
+        /** 连接层失败（拒绝、超时、DNS、连接重置）与入口网关错误才换地址；业务错误、重定向等照常抛出。 */
+        internal fun shouldFailover(error: IOException): Boolean = error is ControllerUnavailable ||
+            error is java.net.SocketException || error is java.net.SocketTimeoutException || error is java.net.UnknownHostException
         /** 数组型 data 包装为 {"items": [...]}，便于沿用对象返回值。 */
         private fun data(response: JSONObject): JSONObject = response.optJSONObject("data")
             ?: response.optJSONArray("data")?.let { JSONObject().put("items", it) } ?: JSONObject()
@@ -183,7 +216,34 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             return data(response)
         }
         val physical = network ?: throw java.io.IOException("没有可用物理网络")
-        val conn = physical.openConnection(URL(validServer(session.getString("server")) + "/api/v1" + path)) as HttpURLConnection
+        val server = validServer(session.getString("server"))
+        val extras = session.optJSONArray(KEY_CONTROL_URLS)?.let { list -> learnedOrigins(server, (0 until list.length()).map { list.optString(it) }) }.orEmpty()
+        var failure: IOException? = null
+        for (origin in attemptOrder(server, extras, activeOrigin)) {
+            check(!cancelled) { "操作已取消" }
+            try { return attempt(physical, server, origin, path, body, auth, method) }
+            catch (e: IOException) { if (!shouldFailover(e)) throw e; failure = failure ?: e }
+        }
+        throw failure ?: IOException("没有可用的控制地址")
+    }
+
+    /** 记录可用地址与代际，并保存服务端通告的备用地址；只读副本（write 为空实现）不会落盘。 */
+    private fun accept(server: String, origin: String, epoch: Long?, advertised: String?) {
+        activeOrigin = origin
+        var changed = false
+        if (epoch != null && epoch > session.optLong(KEY_EPOCH, -1)) { session.put(KEY_EPOCH, epoch); changed = true }
+        if (advertised != null) {
+            val learned = learnedOrigins(server, advertised.split(','))
+            val current = session.optJSONArray(KEY_CONTROL_URLS)?.let { list -> (0 until list.length()).map { list.optString(it) } }.orEmpty()
+            if (learned != current) { session.put(KEY_CONTROL_URLS, org.json.JSONArray(learned)); changed = true }
+        }
+        if (changed && session.has("refresh")) {
+            try { save() } catch (_: Exception) { /* 下次会话保存时一并写入 */ }
+        }
+    }
+
+    private fun attempt(physical: Network, server: String, origin: String, path: String, body: JSONObject, auth: Boolean, method: String): JSONObject {
+        val conn = physical.openConnection(URL(origin + "/api/v1" + path)) as HttpURLConnection
         connection = conn
         try {
             check(!cancelled) { "操作已取消" }
@@ -201,6 +261,11 @@ class Api(private val vault: CredentialStore, private val exchange: ((String, JS
             if (method != "GET") conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
             val receivedMs = System.currentTimeMillis()
+            val epoch = conn.getHeaderField(EPOCH_HEADER)?.trim()?.toLongOrNull()
+            // 代际随会话保存，换服务器登录时自然清空。
+            if (epoch != null && epoch < session.optLong(KEY_EPOCH, -1)) throw ControllerUnavailable("控制面代际过旧，已忽略")
+            if (status in 502..504) throw ControllerUnavailable("控制面暂不可用 (HTTP $status)")
+            accept(server, origin, epoch, conn.getHeaderField(CONTROL_URLS_HEADER))
             conn.date.takeIf { it > 0 }?.let { dateMs ->
                 clockSample = JSONObject().put("date_ms", dateMs).put("sent_ms", sentMs).put("received_ms", receivedMs)
             }

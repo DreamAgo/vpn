@@ -25,12 +25,26 @@ pub const KEY_REFRESH_TOKEN: &str = "refresh_token";
 pub const KEY_USERNAME: &str = "username";
 /// 旧版本曾保存客户端路由声明；升级后仅用于 best-effort 清理，不再读取。
 const LEGACY_KEY_ROUTES: &str = "routed_subnets";
+/// 凭证 key：服务端通告的备用控制面地址（JSON，绑定 server_url）。
+pub const KEY_CONTROL_URLS: &str = "control_urls";
 /// 默认客户端 WireGuard 接口名（可经环境变量 `VPN_CLI_INTERFACE` 覆盖）。
 pub const DEFAULT_INTERFACE: &str = "vpncli0";
+
+/// Shared handle so the daemon can persist learned control origins.
+#[derive(Clone)]
+pub struct ControlStoreHandle(pub std::sync::Arc<dyn crate::api::ControlUrlStore>);
+
+impl std::fmt::Debug for ControlStoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlStore")
+    }
+}
 
 /// daemon 运行配置。
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
+    /// 备用控制面地址的持久化位置（缺省时只在内存中学习）。
+    pub control_store: Option<ControlStoreHandle>,
     /// 服务端基础 URL。
     pub server_url: String,
     /// 已保存的 refresh token（缺失则无法启动）。
@@ -161,6 +175,7 @@ impl CredentialRepo {
 
     /// 清除所有凭证（logout）。
     pub fn clear(&self) -> CliResult<()> {
+        let _ = self.store.delete(KEY_CONTROL_URLS);
         self.store.delete(KEY_REFRESH_TOKEN)?;
         self.store.delete(KEY_SERVER_URL)?;
         self.store.delete(KEY_USERNAME)?;
@@ -180,6 +195,7 @@ impl CredentialRepo {
             return Err(CliError::NotLoggedIn);
         }
         Ok(DaemonConfig {
+            control_store: None,
             device_identity: self.device_identity(&server_url)?,
             server_url,
             refresh_token,
@@ -188,6 +204,39 @@ impl CredentialRepo {
             interface: std::env::var("VPN_CLI_INTERFACE")
                 .unwrap_or_else(|_| DEFAULT_INTERFACE.to_string()),
         })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedControlUrls {
+    server: String,
+    urls: Vec<String>,
+}
+
+impl crate::api::ControlUrlStore for CredentialRepo {
+    /// Only origins learned from the same configured server are restored.
+    fn load(&self, server: &str) -> Vec<String> {
+        self.store
+            .load(KEY_CONTROL_URLS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<SavedControlUrls>(&raw).ok())
+            .filter(|saved| saved.server == server)
+            .map(|saved| saved.urls)
+            .unwrap_or_default()
+    }
+
+    fn save(&self, server: &str, urls: &[String]) {
+        let saved = SavedControlUrls {
+            server: server.to_owned(),
+            urls: urls.to_vec(),
+        };
+        let result = serde_json::to_string(&saved)
+            .map_err(CliError::from)
+            .and_then(|raw| Ok(self.store.save(KEY_CONTROL_URLS, &raw)?));
+        if let Err(error) = result {
+            tracing::warn!(%error, "保存备用控制面地址失败");
+        }
     }
 }
 
@@ -213,6 +262,20 @@ mod tests {
         let path = dir.join("creds.enc");
         let store = FileCredentialStore::with_path_and_home(path, dir);
         CredentialRepo::new(Box::new(store))
+    }
+
+    #[test]
+    fn control_urls_are_bound_to_their_server_and_cleared_on_logout() {
+        use crate::api::ControlUrlStore;
+        let dir = tempdir().unwrap();
+        let repo = file_repo(dir.path());
+        assert!(repo.load("https://a.example").is_empty());
+        repo.save("https://a.example", &["https://b.example".into()]);
+        assert_eq!(repo.load("https://a.example"), ["https://b.example"]);
+        assert!(repo.load("https://other.example").is_empty());
+        repo.save_login("https://a.example", "rt", None).unwrap();
+        repo.clear().unwrap();
+        assert!(repo.load("https://a.example").is_empty());
     }
 
     #[test]

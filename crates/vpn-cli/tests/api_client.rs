@@ -8,7 +8,7 @@ use vpn_api_types::{
     peer::{PeerRegisterRequest, PeerRegisterResponse},
     ApiResponse,
 };
-use vpn_cli::api::ApiClient;
+use vpn_cli::api::{ApiClient, ControlUrlStore};
 use vpn_cli::error::CliError;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -658,4 +658,151 @@ async fn control_plane_responses_track_the_server_clock_offset() {
         .await
         .unwrap();
     assert_eq!(clock.get_ms(), 0);
+}
+
+// ---- 控制器主备：多控制地址故障切换 ----
+
+fn login_ok() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(ok_envelope(LoginResponse {
+        access_token: "atk".into(),
+        refresh_token: "rtk".into(),
+        access_expires_in: 900,
+        must_change_password: false,
+    }))
+}
+
+async fn mount_login(server: &MockServer, response: ResponseTemplate) {
+    server.reset().await;
+    Mock::given(path("/api/v1/auth/login"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+#[derive(Default)]
+struct MemoryControlStore(std::sync::Mutex<Vec<(String, Vec<String>)>>);
+
+impl ControlUrlStore for MemoryControlStore {
+    fn load(&self, server: &str) -> Vec<String> {
+        let saved = self.0.lock().unwrap();
+        saved
+            .iter()
+            .rev()
+            .find(|(s, _)| s == server)
+            .map(|(_, urls)| urls.clone())
+            .unwrap_or_default()
+    }
+    fn save(&self, server: &str, urls: &[String]) {
+        self.0.lock().unwrap().push((server.into(), urls.to_vec()));
+    }
+}
+
+#[tokio::test]
+async fn unreachable_primary_fails_over_to_standby() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let standby = MockServer::start().await;
+    mount_login(&standby, login_ok()).await;
+
+    let client = ApiClient::new(&primary)
+        .unwrap()
+        .with_control_origins(&[standby.uri()]);
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(client.active_origin(), standby.uri());
+    // 记住可用地址：之后的请求直接发往备机。
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(standby.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn gateway_error_fails_over_but_business_error_does_not() {
+    let primary = MockServer::start().await;
+    let standby = MockServer::start().await;
+    mount_login(&primary, ResponseTemplate::new(502)).await;
+    mount_login(&standby, login_ok()).await;
+    let client = ApiClient::new(primary.uri())
+        .unwrap()
+        .with_control_origins(&[standby.uri()]);
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(client.active_origin(), standby.uri());
+
+    // 业务错误（密码错误）直接返回，不再换地址。
+    mount_login(
+        &standby,
+        ResponseTemplate::new(401).set_body_json(err_envelope(1001, "用户名或密码错误")),
+    )
+    .await;
+    mount_login(&primary, login_ok()).await;
+    assert!(client.login("alice", "bad").await.is_err());
+    assert!(primary.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn advertised_standby_is_learned_persisted_and_used() {
+    let primary = MockServer::start().await;
+    let standby = MockServer::start().await;
+    mount_login(
+        &primary,
+        login_ok().insert_header(
+            vpn_cli::api::CONTROL_URLS_HEADER,
+            format!("{}, {}", primary.uri(), standby.uri()),
+        ),
+    )
+    .await;
+    mount_login(&standby, login_ok()).await;
+    let store = std::sync::Arc::new(MemoryControlStore::default());
+    let client = ApiClient::new(primary.uri())
+        .unwrap()
+        .with_control_store(store.clone());
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(client.control_origins(), vec![primary.uri(), standby.uri()]);
+    assert_eq!(store.load(&primary.uri()), vec![standby.uri()]);
+
+    // 主控制器下线后，新进程从存储中恢复备用地址并切换过去。
+    mount_login(&primary, ResponseTemplate::new(503)).await;
+    let restarted = ApiClient::new(primary.uri())
+        .unwrap()
+        .with_control_store(store.clone());
+    restarted.login("alice", "pw").await.unwrap();
+    assert_eq!(restarted.active_origin(), standby.uri());
+}
+
+#[tokio::test]
+async fn stale_controller_epoch_is_skipped() {
+    let a = MockServer::start().await;
+    let stale = MockServer::start().await;
+    let promoted = MockServer::start().await;
+    let epoch = vpn_cli::api::CONTROLLER_EPOCH_HEADER;
+    mount_login(&a, login_ok().insert_header(epoch, "2")).await;
+    mount_login(&stale, login_ok().insert_header(epoch, "1")).await;
+    mount_login(&promoted, login_ok().insert_header(epoch, "3")).await;
+    let client = ApiClient::new(a.uri())
+        .unwrap()
+        .with_control_origins(&[stale.uri(), promoted.uri()]);
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(client.active_origin(), a.uri());
+
+    mount_login(&a, ResponseTemplate::new(504)).await;
+    client.login("alice", "pw").await.unwrap();
+    assert_eq!(client.active_origin(), promoted.uri());
+    assert_eq!(stale.received_requests().await.unwrap().len(), 1);
+}
+
+#[test]
+fn https_server_never_learns_plain_http_origins() {
+    let client = ApiClient::new("https://a.example")
+        .unwrap()
+        .with_control_origins(&[
+            "http://b.example".into(),
+            "https://c.example/".into(),
+            "https://d.example/path".into(),
+        ]);
+    assert_eq!(
+        client.control_origins(),
+        vec![
+            "https://a.example".to_string(),
+            "https://c.example".to_string()
+        ]
+    );
 }

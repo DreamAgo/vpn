@@ -355,6 +355,9 @@ pub struct SyncRequest {
 pub struct SyncResponse {
     epoch: String,
     peers: Vec<SyncPeer>,
+    /// Active/standby controller generation; agents refuse an older one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller_epoch: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -485,6 +488,7 @@ pub struct Cluster {
     config: ClusterConfig,
     transit: Transit,
     runtime: Mutex<Runtime>,
+    controller_epoch: std::sync::OnceLock<u64>,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -574,6 +578,10 @@ fn routes(peer: &PeerRow) -> Vec<String> {
 }
 
 impl Cluster {
+    pub fn set_controller_epoch(&self, epoch: u64) {
+        let _ = self.controller_epoch.set(epoch);
+    }
+
     pub fn traffic_service(&self) -> Arc<crate::services::traffic_service::TrafficService> {
         self.traffic.clone()
     }
@@ -636,6 +644,7 @@ impl Cluster {
             config,
             transit,
             runtime: Mutex::new(runtime),
+            controller_epoch: std::sync::OnceLock::new(),
         });
         let default = cluster.default_gateway().await?;
         if !cluster.has_gateway(&default) {
@@ -1647,7 +1656,11 @@ impl Cluster {
                 });
             }
         }
-        Ok(SyncResponse { epoch, peers })
+        Ok(SyncResponse {
+            epoch,
+            peers,
+            controller_epoch: self.controller_epoch.get().copied(),
+        })
     }
 
     async fn remote_routes(
