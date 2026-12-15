@@ -232,6 +232,16 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/admin/subnets/{id}",
                 patch(handlers::subnets::update_subnet).delete(handlers::subnets::delete_subnet),
             )
+            .route(
+                "/api/v1/admin/forward-blacklist",
+                get(handlers::forward_blacklist::list_rules)
+                    .post(handlers::forward_blacklist::create_rule),
+            )
+            .route(
+                "/api/v1/admin/forward-blacklist/{id}",
+                patch(handlers::forward_blacklist::update_rule)
+                    .delete(handlers::forward_blacklist::delete_rule),
+            )
             .route("/api/v1/peers/register", post(handlers::peers::register))
             .route("/api/v1/peers/heartbeat", post(handlers::peers::heartbeat))
             .route("/api/v1/peers/me", delete(handlers::peers::delete_me))

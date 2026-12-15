@@ -17,7 +17,9 @@ pub mod ip_pool;
 pub mod kernel;
 pub mod keys;
 
-pub use acl::{render_nft_batch, AclLease, NftAclController};
+pub use acl::{
+    render_nft_batch, render_nft_batch_with_policy, AclBlacklistRule, AclLease, NftAclController,
+};
 pub use config::{render_client_config, WgPeerConfig};
 pub use control::{NoopWireGuardControl, WireGuardControl};
 pub use ip_pool::IpPool;

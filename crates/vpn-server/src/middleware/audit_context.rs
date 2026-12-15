@@ -49,6 +49,31 @@ pub async fn snapshot(conn: &mut SqliteConnection, table: &str, id: &str) -> Res
                 .bind(id).fetch_all(conn).await.map_err(db)?;
             return Ok(json!({"group_ids": ids}));
         }
+        "forward_ip_blacklist" => {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT json_object('cidr',cidr,'description',description,'enabled',enabled) FROM forward_ip_blacklist WHERE id=?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db)?;
+            let Some(raw) = raw else {
+                return Ok(Value::Null);
+            };
+            let mut value: Value =
+                serde_json::from_str(&raw).map_err(|e| AppError::Internal(Box::new(e)))?;
+            let user_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT user_id FROM forward_ip_blacklist_exemptions WHERE rule_id=? ORDER BY user_id",
+            )
+            .bind(id)
+            .fetch_all(conn)
+            .await
+            .map_err(db)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("allowed_user_ids".to_string(), json!(user_ids));
+            }
+            return Ok(value);
+        }
         _ => return Err(AppError::Validation("不支持的审计资源".into())),
     };
     let sql = format!("SELECT json_object({columns}) FROM {table} WHERE {key}=?");

@@ -22,6 +22,7 @@ import {
   MoonOutlined,
   SunOutlined,
   CloudDownloadOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 
 import { useAuthStore } from '@/stores/authStore';
@@ -78,6 +79,7 @@ const adminNav: NavGroup[] = [
     key: 'security',
     name: '安全与审计',
     items: [
+      { path: '/forward-blacklist', name: '转发黑名单', icon: <StopOutlined /> },
       { path: '/audit-logs', name: '审计日志', icon: <FileTextOutlined /> },
       { path: '/api-keys', name: 'API Key', icon: <KeyOutlined /> },
     ],

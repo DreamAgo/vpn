@@ -1,13 +1,13 @@
 //! SQLite 授权事实源到 nftables 短租约快照的同步服务。
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use ipnet::Ipv4Net;
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use vpn_core::{AppError, Result};
-use vpn_wireguard::{AclLease, NftAclController};
+use vpn_wireguard::{AclBlacklistRule, AclLease, NftAclController};
 
 use super::PeerService;
 
@@ -20,6 +20,7 @@ pub struct NetworkAclService {
     peer_service: Arc<PeerService>,
     controller: NftAclController,
     vpn_subnet: Ipv4Net,
+    default_deny: bool,
     refresh_lock: Arc<Mutex<()>>,
 }
 
@@ -35,8 +36,14 @@ impl NetworkAclService {
             peer_service,
             controller: NftAclController::new(iface, vpn_subnet)?,
             vpn_subnet,
+            default_deny: true,
             refresh_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub fn with_default_deny(mut self, default_deny: bool) -> Self {
+        self.default_deny = default_deny;
+        self
     }
 
     pub fn with_interfaces(mut self, interfaces: &[String]) -> Result<Self> {
@@ -46,12 +53,25 @@ impl NetworkAclService {
 
     /// kernel 后端启动必须先成功建立 fail-closed 快照，再对外提供服务。
     pub async fn start(&self) -> Result<()> {
-        self.controller.verify_available().await?;
+        if self.default_deny {
+            self.controller.verify_available().await?;
+        }
         self.refresh().await
     }
 
     pub async fn refresh(&self) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
+        let blacklist = build_blacklist_snapshot(&self.pool).await?;
+        if !self.default_deny {
+            if blacklist.is_empty() {
+                return NftAclController::cleanup_owned_table_if_present().await;
+            }
+            self.controller.verify_available().await?;
+            return self
+                .controller
+                .apply_with_policy(&[], &[], &blacklist, false)
+                .await;
+        }
         let now = Utc::now().timestamp_millis();
         let server_routes = self.peer_service.server_routes().await;
         let (mut leases, site_sources) =
@@ -63,7 +83,9 @@ impl NetworkAclService {
             lease.timeout_ms = lease.timeout_ms.saturating_sub(elapsed_ms);
         }
         leases.retain(|lease| lease.timeout_ms > 0);
-        self.controller.apply(&leases, &site_sources).await
+        self.controller
+            .apply_with_policy(&leases, &site_sources, &blacklist, true)
+            .await
     }
 
     pub fn spawn(self: Arc<Self>) {
@@ -166,6 +188,65 @@ async fn build_acl_snapshot(
         }
     }
     Ok((leases, site_sources))
+}
+
+async fn build_blacklist_snapshot(pool: &SqlitePool) -> Result<Vec<AclBlacklistRule>> {
+    let rules: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, cidr FROM forward_ip_blacklist WHERE enabled = 1 ORDER BY cidr ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let exemptions: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT ex.rule_id, p.vpn_ip
+           FROM forward_ip_blacklist_exemptions ex
+           JOIN forward_ip_blacklist b ON b.id = ex.rule_id AND b.enabled = 1
+           JOIN users u ON u.id = ex.user_id
+           JOIN peers p ON p.user_id = u.id
+          WHERE p.status NOT IN ('deleted', 'force_removed')
+            AND u.status = 'active'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM external_identities e
+              JOIN feishu_user_states f ON f.subject = e.subject
+              WHERE e.provider = 'feishu' AND e.user_id = u.id AND f.blocked = 1
+            )"#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+
+    let mut allowed_by_rule: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
+    for (rule_id, vpn_ip) in exemptions {
+        let Ok(source) = vpn_ip.parse::<Ipv4Addr>() else {
+            tracing::warn!(vpn_ip, "忽略黑名单放行中的非法 peer VPN IP");
+            continue;
+        };
+        allowed_by_rule.entry(rule_id).or_default().push(source);
+    }
+
+    let mut result = Vec::with_capacity(rules.len());
+    for (rule_id, cidr) in rules {
+        let Ok(destination) = cidr.parse::<Ipv4Net>() else {
+            tracing::warn!(cidr, "忽略数据库中的非法黑名单 CIDR");
+            continue;
+        };
+        if destination.prefix_len() == 0 {
+            continue;
+        }
+        let mut allowed_sources = allowed_by_rule.remove(&rule_id).unwrap_or_default();
+        allowed_sources.sort();
+        allowed_sources.dedup();
+        result.push(AclBlacklistRule {
+            destination: destination.trunc(),
+            allowed_sources,
+        });
+    }
+    Ok(result)
 }
 
 fn append_routes(
@@ -390,5 +471,74 @@ mod tests {
             lease.source == "10.8.0.5".parse::<Ipv4Addr>().unwrap()
                 && lease.destination == "172.31.9.0/24".parse::<Ipv4Net>().unwrap()
         }));
+    }
+
+    #[tokio::test]
+    async fn blacklist_snapshot_includes_only_enabled_rules_and_active_exempt_peers() {
+        let pool = setup_pool().await;
+        for (id, status) in [("alice", "active"), ("bob", "disabled")] {
+            sqlx::query(
+                r#"INSERT INTO users
+                   (id,username,email,password_hash,role,status,must_change_password,created_at,updated_at,access_mode)
+                   VALUES (?1,?1,?2,'h','user',?3,0,0,0,'legacy')"#,
+            )
+            .bind(id)
+            .bind(format!("{id}@example.test"))
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (pid, uid, ip, status) in [
+            ("p1", "alice", "10.8.0.2", "online"),
+            ("p2", "alice", "10.8.0.3", "offline"),
+            ("p3", "alice", "10.8.0.4", "deleted"),
+            ("p4", "bob", "10.8.0.5", "online"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO peers
+                   (id,user_id,device_name,wg_public_key,vpn_ip,status,created_at,updated_at,routed_subnets)
+                   VALUES (?1,?2,'dev',?3,?4,?5,0,0,'')"#,
+            )
+            .bind(pid)
+            .bind(uid)
+            .bind(format!("pk-{pid}"))
+            .bind(ip)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO forward_ip_blacklist (id,cidr,description,enabled,created_at,updated_at)
+               VALUES ('r1','10.1.2.3/32','db',1,0,0),
+                      ('r2','10.2.0.0/24','disabled',0,0,0),
+                      ('r3','192.168.9.0/24','all-blocked',1,0,0)"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO forward_ip_blacklist_exemptions (rule_id,user_id)
+               VALUES ('r1','alice'),('r1','bob'),('r2','alice')"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let snapshot = build_blacklist_snapshot(&pool).await.unwrap();
+        assert_eq!(
+            snapshot,
+            vec![
+                AclBlacklistRule {
+                    destination: "10.1.2.3/32".parse().unwrap(),
+                    allowed_sources: vec!["10.8.0.2".parse().unwrap(), "10.8.0.3".parse().unwrap(),],
+                },
+                AclBlacklistRule {
+                    destination: "192.168.9.0/24".parse().unwrap(),
+                    allowed_sources: vec![],
+                },
+            ]
+        );
     }
 }
