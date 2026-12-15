@@ -11,17 +11,19 @@ use vpn_server::{
     ratelimit::LoginAttempts,
     repositories::{
         SqliteAccessGrantRepository, SqliteApiKeyRepository, SqliteAuditLogRepository,
-        SqliteDomainEventRepository, SqliteNotificationEventRepository, SqlitePeerRepository,
-        SqliteSessionRepository, SqliteSubnetRepository, SqliteSystemConfigRepository,
-        SqliteUserGroupRepository, SqliteUserRepository,
+        SqliteDomainEventRepository, SqliteForwardBlacklistRepository,
+        SqliteNotificationEventRepository, SqlitePeerRepository, SqliteSessionRepository,
+        SqliteSubnetRepository, SqliteSystemConfigRepository, SqliteUserGroupRepository,
+        SqliteUserRepository,
     },
     services::{
         build_peer_service_with_backend, domain_event_service, ApiKeyService, Argon2Hasher,
         AuditService, AuthService, ConfigService, DomainEventService, ExternalOptionsService,
-        FeishuApprovalService, FeishuAuthService, IntegrationSettingsService, JwtTokenIssuer,
-        NetworkAclService, NetworkSettingsService, NotificationService, PeerService,
-        ReqwestFeishuApprovalApi, ReqwestFeishuIdentityProvider, SubnetExternalOptionProvider,
-        SubnetService, UserGroupExternalOptionProvider, UserGroupService, UserService,
+        FeishuApprovalService, FeishuAuthService, ForwardBlacklistService,
+        IntegrationSettingsService, JwtTokenIssuer, NetworkAclService, NetworkSettingsService,
+        NotificationService, PeerService, ReqwestFeishuApprovalApi, ReqwestFeishuIdentityProvider,
+        SubnetExternalOptionProvider, SubnetService, UserGroupExternalOptionProvider,
+        UserGroupService, UserService,
     },
     shutdown::shutdown_or_restart,
     startup, AppState, ServerConfig,
@@ -258,6 +260,9 @@ async fn run(
     let subnet_service = Arc::new(SubnetService::new(SqliteSubnetRepository::new(
         pool.clone(),
     )));
+    let forward_blacklist_service = Arc::new(ForwardBlacklistService::new(
+        SqliteForwardBlacklistRepository::new(pool.clone()),
+    ));
     let mut external_options_service =
         ExternalOptionsService::new(config.feishu_approval_options.token.clone());
     external_options_service
@@ -406,6 +411,21 @@ async fn run(
             .context("初始化 nftables 强制 ACL 失败（拒绝启动）")?;
         service.clone().spawn();
         Some(service)
+    } else if applied_network.vpn.wg_backend != "noop" {
+        let service = Arc::new(
+            NetworkAclService::new(
+                pool.clone(),
+                peer_service.clone(),
+                &applied_network.vpn.wg_interface,
+                subnet,
+            )?
+            .with_default_deny(false),
+        );
+        service
+            .start()
+            .await
+            .context("初始化转发黑名单 nftables ACL 失败")?;
+        Some(service)
     } else {
         None
     };
@@ -536,6 +556,7 @@ async fn run(
         .with_user_service(user_service)
         .with_user_group_service(user_group_service)
         .with_subnet_service(subnet_service)
+        .with_forward_blacklist_service(forward_blacklist_service)
         .with_external_options_service(external_options_service)
         .with_peer_service(peer_service)
         .with_audit_service(audit_service)

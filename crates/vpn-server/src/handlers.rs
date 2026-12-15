@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod controller;
 pub mod external_options;
 pub mod feishu_approval;
+pub mod forward_blacklist;
 pub mod groups;
 pub mod health;
 pub mod openapi;

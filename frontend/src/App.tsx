@@ -23,6 +23,7 @@ import { AccountSettingsPage } from './pages/AccountSettingsPage';
 import { UsersPage } from './pages/UsersPage';
 import { GroupsPage } from './pages/GroupsPage';
 import { SubnetsPage } from './pages/SubnetsPage';
+import { ForwardBlacklistPage } from './pages/ForwardBlacklistPage';
 import { PeersPage } from './pages/PeersPage';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { ConnectionGuidePage } from './pages/ConnectionGuidePage';
@@ -164,6 +165,14 @@ function App() {
                     element={
                       <RequireAdminRoute>
                         <ApiKeysPage />
+                      </RequireAdminRoute>
+                    }
+                  />
+                  <Route
+                    path="/forward-blacklist"
+                    element={
+                      <RequireAdminRoute>
+                        <ForwardBlacklistPage />
                       </RequireAdminRoute>
                     }
                   />

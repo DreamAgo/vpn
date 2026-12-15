@@ -357,6 +357,38 @@ export interface UpdateSubnetRequest {
   cidrs?: string[];
 }
 
+// ===== 转发 IP 黑名单 DTOs（与 vpn-api-types::blacklist 对齐） =====
+export interface BlacklistAllowedUserDto {
+  id: string;
+  username: string;
+  email: string;
+  status: string;
+}
+
+export interface ForwardBlacklistRuleDto {
+  id: string;
+  cidr: string;
+  description: string;
+  enabled: boolean;
+  allowedUsers: BlacklistAllowedUserDto[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateForwardBlacklistRequest {
+  cidr: string;
+  description?: string;
+  enabled?: boolean;
+  allowedUserIds?: string[];
+}
+
+export interface UpdateForwardBlacklistRequest {
+  cidr?: string;
+  description?: string;
+  enabled?: boolean;
+  allowedUserIds?: string[];
+}
+
 export interface CreateUserRequest {
   username: string;
   email: string;

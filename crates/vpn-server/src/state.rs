@@ -6,9 +6,9 @@ use vpn_core::time::{Clock, SystemClock};
 
 use crate::services::{
     ApiKeyService, AuditService, AuthService, ConfigService, DomainEventService,
-    ExternalOptionsService, FeishuApprovalService, FeishuAuthService, IntegrationSettingsService,
-    NetworkAclService, NetworkSettingsService, NotificationService, PeerService, SubnetService,
-    UserGroupService, UserService,
+    ExternalOptionsService, FeishuApprovalService, FeishuAuthService, ForwardBlacklistService,
+    IntegrationSettingsService, NetworkAclService, NetworkSettingsService, NotificationService,
+    PeerService, SubnetService, UserGroupService, UserService,
 };
 
 /// AppState 持有所有跨 handler 共享的资源。
@@ -32,6 +32,7 @@ pub struct AppState {
     pub user_service: Option<Arc<UserService>>,
     pub user_group_service: Option<Arc<UserGroupService>>,
     pub subnet_service: Option<Arc<SubnetService>>,
+    pub forward_blacklist_service: Option<Arc<ForwardBlacklistService>>,
     pub peer_service: Option<Arc<PeerService>>,
     pub audit_service: Option<Arc<AuditService>>,
     pub config_service: Option<Arc<ConfigService>>,
@@ -62,6 +63,7 @@ impl AppState {
             user_service: None,
             user_group_service: None,
             subnet_service: None,
+            forward_blacklist_service: None,
             peer_service: None,
             audit_service: None,
             config_service: None,
@@ -155,6 +157,11 @@ impl AppState {
         self
     }
 
+    pub fn with_forward_blacklist_service(mut self, svc: Arc<ForwardBlacklistService>) -> Self {
+        self.forward_blacklist_service = Some(svc);
+        self
+    }
+
     pub fn with_peer_service(mut self, svc: Arc<PeerService>) -> Self {
         self.peer_service = Some(svc);
         self
@@ -239,6 +246,15 @@ impl AppState {
         self.subnet_service
             .clone()
             .ok_or_else(|| vpn_core::AppError::Config("subnet_service 未初始化".to_string()))
+    }
+
+    /// 获取 ForwardBlacklistService，未初始化则返回错误（启动顺序问题）。
+    pub fn forward_blacklist_service(
+        &self,
+    ) -> Result<Arc<ForwardBlacklistService>, vpn_core::AppError> {
+        self.forward_blacklist_service.clone().ok_or_else(|| {
+            vpn_core::AppError::Config("forward_blacklist_service 未初始化".to_string())
+        })
     }
 
     /// 获取 PeerService，未初始化则返回错误（启动顺序问题）。

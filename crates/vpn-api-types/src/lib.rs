@@ -10,6 +10,7 @@
 pub mod api_key;
 pub mod audit;
 pub mod auth;
+pub mod blacklist;
 pub mod envelope;
 pub mod error_codes;
 pub mod external_options;

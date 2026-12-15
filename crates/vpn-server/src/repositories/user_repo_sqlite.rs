@@ -621,6 +621,12 @@ impl SqliteUserRepository {
             .await
             .map_err(|e| AppError::Database(Box::new(e)))?;
 
+        sqlx::query("DELETE FROM forward_ip_blacklist_exemptions WHERE user_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(Box::new(e)))?;
+
         let result = sqlx::query("DELETE FROM users WHERE id = ?1")
             .bind(id)
             .execute(&mut *tx)

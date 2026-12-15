@@ -238,6 +238,7 @@ pub fn infer_action(method: &str, path: &str) -> String {
         ("POST", "/api/v1/admin/api-keys") => "api_key.create".into(),
         ("POST", "/api/v1/admin/groups") => "group.create".into(),
         ("POST", "/api/v1/admin/subnets") => "subnet.create".into(),
+        ("POST", "/api/v1/admin/forward-blacklist") => "forward_blacklist.create".into(),
         ("POST", "/api/v1/admin/users") => "user_create".to_string(),
         ("POST", "/api/v1/auth/first-time-setup") => "first_time_setup".to_string(),
         ("POST", "/api/v1/auth/login") => "login".to_string(),
@@ -257,6 +258,7 @@ pub fn infer_action(method: &str, path: &str) -> String {
                 ("/api/v1/admin/api-keys/", "api_key"),
                 ("/api/v1/admin/groups/", "group"),
                 ("/api/v1/admin/subnets/", "subnet"),
+                ("/api/v1/admin/forward-blacklist/", "forward_blacklist"),
             ] {
                 if p.strip_prefix(prefix)
                     .is_some_and(|id| !id.is_empty() && !id.contains('/'))

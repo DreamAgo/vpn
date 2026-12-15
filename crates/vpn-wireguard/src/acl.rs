@@ -24,6 +24,13 @@ pub struct AclLease {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclBlacklistRule {
+    pub destination: Ipv4Net,
+    /// 豁免该黑名单规则的源 VPN IP（放行用户的活跃 peer 地址）。
+    pub allowed_sources: Vec<Ipv4Addr>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NftAclController {
     iface: String,
@@ -120,6 +127,25 @@ impl NftAclController {
 
     /// 校验后原子更新独立 table。若 table 尚不存在，首次事务会连同默认 drop 链一起创建。
     pub async fn apply(&self, leases: &[AclLease], site_sources: &[Ipv4Net]) -> Result<()> {
+        self.apply_with_policy(leases, site_sources, &[], true)
+            .await
+    }
+
+    /// 校验后原子更新独立 table，支持转发黑名单与 default-deny/blacklist-only 两种模式。
+    ///
+    /// - `default_deny = true`：黑名单优先丢弃，其次按租约/站点规则放行，末尾 `counter drop`。
+    /// - `default_deny = false`：仅下发黑名单丢弃规则，其余流量走链默认 `policy accept`；
+    ///   当黑名单为空时自动清理本组件独占 table。
+    pub async fn apply_with_policy(
+        &self,
+        leases: &[AclLease],
+        site_sources: &[Ipv4Net],
+        blacklist: &[AclBlacklistRule],
+        default_deny: bool,
+    ) -> Result<()> {
+        if !default_deny && blacklist.is_empty() {
+            return Self::cleanup_owned_table_if_present().await;
+        }
         let started = std::time::Instant::now();
         let exists = Command::new("nft")
             .args(["list", "table", TABLE_FAMILY, TABLE_NAME])
@@ -130,28 +156,41 @@ impl NftAclController {
             .map_err(|error| AppError::WireGuard(format!("探测 nft ACL table 失败: {error}")))?
             .success();
         let interfaces = self.match_interfaces();
-        let batch =
-            render_nft_for_interfaces(&interfaces, self.vpn_subnet, leases, site_sources, exists);
+        let batch = render_nft_for_interfaces(
+            &interfaces,
+            self.vpn_subnet,
+            leases,
+            site_sources,
+            blacklist,
+            default_deny,
+            exists,
+        );
         run_nft_batch(&batch, true).await?;
         // `nft --check` 也会消耗租约时间；实际事务必须使用扣减后的 timeout，不能
         // 让校验时延把授权推过数据库中的独占 expires_at。
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let adjusted = leases
-            .iter()
-            .filter_map(|lease| {
-                let timeout_ms = lease.timeout_ms.saturating_sub(elapsed_ms);
-                (timeout_ms > 0).then_some(AclLease {
-                    source: lease.source,
-                    destination: lease.destination,
-                    timeout_ms,
+        let adjusted = if default_deny {
+            leases
+                .iter()
+                .filter_map(|lease| {
+                    let timeout_ms = lease.timeout_ms.saturating_sub(elapsed_ms);
+                    (timeout_ms > 0).then_some(AclLease {
+                        source: lease.source,
+                        destination: lease.destination,
+                        timeout_ms,
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let batch = render_nft_for_interfaces(
             &interfaces,
             self.vpn_subnet,
             &adjusted,
             site_sources,
+            blacklist,
+            default_deny,
             exists,
         );
         run_nft_batch(&batch, false).await
@@ -200,11 +239,33 @@ pub fn render_nft_batch(
     site_sources: &[Ipv4Net],
     table_exists: bool,
 ) -> String {
+    render_nft_batch_with_policy(
+        iface,
+        vpn_subnet,
+        leases,
+        site_sources,
+        &[],
+        true,
+        table_exists,
+    )
+}
+
+pub fn render_nft_batch_with_policy(
+    iface: &str,
+    vpn_subnet: Ipv4Net,
+    leases: &[AclLease],
+    site_sources: &[Ipv4Net],
+    blacklist: &[AclBlacklistRule],
+    default_deny: bool,
+    table_exists: bool,
+) -> String {
     render_nft_for_interfaces(
         &format!("\"{iface}\""),
         vpn_subnet,
         leases,
         site_sources,
+        blacklist,
+        default_deny,
         table_exists,
     )
 }
@@ -214,6 +275,8 @@ fn render_nft_for_interfaces(
     vpn_subnet: Ipv4Net,
     leases: &[AclLease],
     site_sources: &[Ipv4Net],
+    blacklist: &[AclBlacklistRule],
+    default_deny: bool,
     table_exists: bool,
 ) -> String {
     let mut script = String::new();
@@ -226,6 +289,47 @@ fn render_nft_for_interfaces(
     script.push_str(&format!(
         "add chain {TABLE_FAMILY} {TABLE_NAME} forward {{ type filter hook forward priority -100; policy accept; }}\n"
     ));
+
+    // 转发 IP 黑名单优先于所有放行规则：命中目标 CIDR 且源 IP 不在该规则放行集合内的包直接丢弃。
+    // 被放行的用户仅跳过该黑名单 drop 规则；在 default_deny 模式下仍须命中后续白名单授权。
+    let mut grouped_blacklist: BTreeMap<Ipv4Net, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+    for rule in blacklist {
+        if rule.destination.prefix_len() == 0 {
+            continue;
+        }
+        let entry = grouped_blacklist
+            .entry(rule.destination.trunc())
+            .or_default();
+        entry.extend(rule.allowed_sources.iter().copied());
+    }
+    for (index, (destination, allowed_sources)) in grouped_blacklist.into_iter().enumerate() {
+        if allowed_sources.is_empty() {
+            script.push_str(&format!(
+                "add rule {TABLE_FAMILY} {TABLE_NAME} forward iifname {interfaces} ip daddr {destination} counter drop\n"
+            ));
+        } else {
+            let set_name = format!("blacklist_allow_{index}");
+            script.push_str(&format!(
+                "add set {TABLE_FAMILY} {TABLE_NAME} {set_name} {{ type ipv4_addr; }}\n"
+            ));
+            let elements = allowed_sources
+                .into_iter()
+                .map(|source| source.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            script.push_str(&format!(
+                "add element {TABLE_FAMILY} {TABLE_NAME} {set_name} {{ {elements} }}\n"
+            ));
+            script.push_str(&format!(
+                "add rule {TABLE_FAMILY} {TABLE_NAME} forward iifname {interfaces} ip saddr != @{set_name} ip daddr {destination} counter drop\n"
+            ));
+        }
+    }
+
+    if !default_deny {
+        return script;
+    }
+
     // VPN 内基础通信始终允许。该规则不允许访问任意业务网段。
     script.push_str(&format!(
         "add rule {TABLE_FAMILY} {TABLE_NAME} forward iifname {interfaces} ip daddr {vpn_subnet} accept\n"
@@ -362,5 +466,74 @@ mod tests {
         assert!(supernet_accepts[0].contains("ip saddr @route_0"));
         assert!(!script.contains("iifname \"wg0\" ip daddr 10.0.0.0/8 accept"));
         assert!(script.ends_with("iifname \"wg0\" counter drop\n"));
+    }
+
+    #[test]
+    fn renders_blacklist_before_accept_rules_with_user_exemptions() {
+        let script = render_nft_batch_with_policy(
+            "wg0",
+            "10.8.0.0/24".parse().unwrap(),
+            &[AclLease {
+                source: "10.8.0.2".parse().unwrap(),
+                destination: "192.168.0.0/16".parse().unwrap(),
+                timeout_ms: 60_000,
+            }],
+            &[],
+            &[
+                AclBlacklistRule {
+                    destination: "192.168.1.10/32".parse().unwrap(),
+                    allowed_sources: vec!["10.8.0.2".parse().unwrap()],
+                },
+                AclBlacklistRule {
+                    destination: "192.168.2.0/24".parse().unwrap(),
+                    allowed_sources: vec![],
+                },
+            ],
+            true,
+            false,
+        );
+
+        let allow_set_pos = script
+            .find("add set inet yilian_vpn_acl blacklist_allow_0 { type ipv4_addr; }")
+            .unwrap();
+        let exempt_drop_pos = script
+            .find("iifname \"wg0\" ip saddr != @blacklist_allow_0 ip daddr 192.168.1.10/32 counter drop")
+            .unwrap();
+        let global_drop_pos = script
+            .find("iifname \"wg0\" ip daddr 192.168.2.0/24 counter drop")
+            .unwrap();
+        let vpn_accept_pos = script
+            .find("iifname \"wg0\" ip daddr 10.8.0.0/24 accept")
+            .unwrap();
+        assert!(allow_set_pos < exempt_drop_pos);
+        assert!(exempt_drop_pos < vpn_accept_pos);
+        assert!(global_drop_pos < vpn_accept_pos);
+        assert!(script.contains("add element inet yilian_vpn_acl blacklist_allow_0 { 10.8.0.2 }"));
+        assert!(script.ends_with("iifname \"wg0\" counter drop\n"));
+    }
+
+    #[test]
+    fn renders_blacklist_only_mode_without_final_drop() {
+        let script = render_nft_batch_with_policy(
+            "wg0",
+            "10.8.0.0/24".parse().unwrap(),
+            &[],
+            &[],
+            &[AclBlacklistRule {
+                destination: "10.20.30.40/32".parse().unwrap(),
+                allowed_sources: vec!["10.8.0.5".parse().unwrap(), "10.8.0.6".parse().unwrap()],
+            }],
+            false,
+            false,
+        );
+
+        assert!(script.contains("hook forward priority -100; policy accept;"));
+        assert!(script
+            .contains("add element inet yilian_vpn_acl blacklist_allow_0 { 10.8.0.5, 10.8.0.6 }"));
+        assert!(script.contains(
+            "iifname \"wg0\" ip saddr != @blacklist_allow_0 ip daddr 10.20.30.40/32 counter drop"
+        ));
+        assert!(!script.ends_with("iifname \"wg0\" counter drop\n"));
+        assert!(!script.contains("ip daddr 10.8.0.0/24 accept"));
     }
 }
