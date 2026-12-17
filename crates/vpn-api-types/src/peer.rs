@@ -195,6 +195,20 @@ pub struct AdminPeerView {
     pub gateway_quality: Option<GatewayQualityView>,
 }
 
+/// admin 节点页顶部计数卡片（`GET /api/v1/admin/peers/stats`）。
+/// 各项与列表同名筛选条件的 `total` 完全一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AdminPeerStats {
+    /// 全部节点（不加筛选）。
+    pub total: u64,
+    /// `status=online`。
+    pub online: u64,
+    /// `status=offline`。
+    pub offline: u64,
+    /// `site_gateway=yes`：声明了可路由网段的站点网关。
+    pub site_gateway: u64,
+}
+
 /// 节点属性变更记录（OS / IP / Endpoint / 设备名 / 版本；节点健康监控）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerEventView {

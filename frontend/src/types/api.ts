@@ -401,6 +401,14 @@ export interface CreateUserResponse {
   initialPassword: string;
 }
 
+/** GET /admin/users/stats：用户页顶部计数卡片。 */
+export interface UserStats {
+  total: number;
+  online: number;
+  disabled: number;
+  grantExpired: number;
+}
+
 export interface ListUsersQuery {
   page?: number;
   pageSize?: number;
@@ -519,6 +527,14 @@ export interface PeerEventQuery {
 
 export interface UpdatePeerRoutesRequest {
   routedSubnets: string[];
+}
+
+/** GET /admin/peers/stats：节点页顶部计数卡片（含已删除节点，与列表默认筛选一致）。 */
+export interface AdminPeerStats {
+  total: number;
+  online: number;
+  offline: number;
+  siteGateway: number;
 }
 
 export interface AdminPeerQuery {

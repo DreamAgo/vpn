@@ -4,11 +4,17 @@
  * 所有方法返回业务 data（axios 拦截器已解包 ApiResponse）。
  */
 import { http } from './http';
-import type { AdminPeerQuery, AdminPeerView, Page, PeerEventQuery, PeerEventView } from '@/types/api';
+import type { AdminPeerQuery, AdminPeerStats, AdminPeerView, Page, PeerEventQuery, PeerEventView } from '@/types/api';
 
 export const peersApi = {
   async listAdminPeers(query: AdminPeerQuery): Promise<Page<AdminPeerView>> {
     const res = await http.get<Page<AdminPeerView>>('/admin/peers', { params: query });
+    return res.data;
+  },
+
+  /** 节点计数（全部 / 在线 / 离线 / 站点网关），一次请求取代多次 page_size=1。 */
+  async getAdminPeerStats(): Promise<AdminPeerStats> {
+    const res = await http.get<AdminPeerStats>('/admin/peers/stats');
     return res.data;
   },
 

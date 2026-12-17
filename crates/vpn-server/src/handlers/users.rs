@@ -62,6 +62,16 @@ pub async fn list_users(
     Ok(success(&state, page))
 }
 
+/// GET /api/v1/admin/users/stats：用户页顶部计数卡片，一次返回全部计数。
+#[tracing::instrument(skip(state))]
+pub async fn user_stats(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<ApiResponse<vpn_api_types::user::UserStats>>, ApiError> {
+    let stats = state.user_service()?.user_stats().await?;
+    Ok(success(&state, stats))
+}
+
 /// Story 3.3：PATCH /api/v1/admin/users/:id
 ///
 /// 支持更新 status（启用/禁用）与 max_devices（终端数量上限），至少携带其一。

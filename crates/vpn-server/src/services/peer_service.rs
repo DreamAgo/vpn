@@ -1271,6 +1271,33 @@ impl PeerService {
         self.list_admin_peers_in(query, None).await
     }
 
+    /// 节点页顶部计数卡片。直接复用列表的筛选与计数逻辑，保证与
+    /// `list_admin_peers_in` 对应筛选的 `total` 一致；一次请求返回全部计数。
+    pub async fn admin_peer_stats(&self) -> Result<vpn_api_types::peer::AdminPeerStats> {
+        use crate::repositories::peer_repo_sqlite::AdminPeerFilter;
+        let filter = |patch: fn(&mut AdminPeerFilter)| {
+            let mut filter = AdminPeerFilter::default();
+            patch(&mut filter);
+            filter
+        };
+        let all = filter(|_| {});
+        let online = filter(|f| f.status = Some("online".into()));
+        let offline = filter(|f| f.status = Some("offline".into()));
+        let site = filter(|f| f.site_gateway = Some("yes".into()));
+        let (total, online, offline, site_gateway) = tokio::try_join!(
+            self.peer_repo.count_admin(&all),
+            self.peer_repo.count_admin(&online),
+            self.peer_repo.count_admin(&offline),
+            self.peer_repo.count_admin(&site),
+        )?;
+        Ok(vpn_api_types::peer::AdminPeerStats {
+            total: total as u64,
+            online: online as u64,
+            offline: offline as u64,
+            site_gateway: site_gateway as u64,
+        })
+    }
+
     /// 同 [`Self::list_admin_peers`]，`peer_ids` 为 Some 时只返回这些节点
     /// （按集群当前网关筛选时由调用方解析出的节点集合）。
     pub async fn list_admin_peers_in(

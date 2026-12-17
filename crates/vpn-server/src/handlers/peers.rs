@@ -204,6 +204,16 @@ pub async fn list_admin_peers(
     Ok(success(&state, page))
 }
 
+/// GET /api/v1/admin/peers/stats：节点页顶部计数卡片，一次返回全部计数。
+#[tracing::instrument(skip(state))]
+pub async fn admin_peer_stats(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<ApiResponse<vpn_api_types::peer::AdminPeerStats>>, ApiError> {
+    let stats = state.peer_service()?.admin_peer_stats().await?;
+    Ok(success(&state, stats))
+}
+
 /// PATCH /api/v1/admin/peers/:id（需 admin，编辑路由网段 / 异地组网）
 #[tracing::instrument(skip(state, body))]
 pub async fn update_peer_routes(

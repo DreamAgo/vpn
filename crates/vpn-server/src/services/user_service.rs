@@ -6,7 +6,7 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use uuid::Uuid;
 use vpn_api_types::{
-    user::{CreateUserResponse, ListUsersQuery, UserApprovalGrantDto, UserDto},
+    user::{CreateUserResponse, ListUsersQuery, UserApprovalGrantDto, UserDto, UserStats},
     Page,
 };
 use vpn_core::{service::PasswordHasher, AppError, Result};
@@ -190,6 +190,36 @@ impl UserService {
         Ok(CreateUserResponse {
             user: self.user_dto(row).await?,
             initial_password: plaintext,
+        })
+    }
+
+    /// 用户页顶部计数卡片。直接复用列表的筛选与计数逻辑，保证与
+    /// `list_users` 对应筛选的 `total` 一致；一次请求返回全部计数。
+    pub async fn user_stats(&self) -> Result<UserStats> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let filter = |patch: fn(&mut UserListFilter)| {
+            let mut filter = UserListFilter {
+                now_ms,
+                ..UserListFilter::default()
+            };
+            patch(&mut filter);
+            filter
+        };
+        let all = filter(|_| {});
+        let online = filter(|f| f.presence = Some("online".into()));
+        let disabled = filter(|f| f.status = Some("disabled".into()));
+        let expired = filter(|f| f.grant = Some("expired".into()));
+        let (total, online, disabled, grant_expired) = tokio::try_join!(
+            self.user_repo.count(&all),
+            self.user_repo.count(&online),
+            self.user_repo.count(&disabled),
+            self.user_repo.count(&expired),
+        )?;
+        Ok(UserStats {
+            total: total as u64,
+            online: online as u64,
+            disabled: disabled as u64,
+            grant_expired: grant_expired as u64,
         })
     }
 

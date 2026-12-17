@@ -12,6 +12,7 @@ import type {
   ResetPasswordResponse,
   UpdateUserRequest,
   UserDto,
+  UserStats,
   FeishuBindingDto,
   FeishuLookupRequest,
 } from '@/types/api';
@@ -39,6 +40,12 @@ export const usersApi = {
 
   async listUsers(query: ListUsersQuery): Promise<Page<UserDto>> {
     const res = await http.get<Page<UserDto>>('/admin/users', { params: query });
+    return res.data;
+  },
+
+  /** 用户计数（全部 / 终端在线 / 已禁用 / 审批已到期），一次请求取代多次 page_size=1。 */
+  async getUserStats(): Promise<UserStats> {
+    const res = await http.get<UserStats>('/admin/users/stats');
     return res.data;
   },
 

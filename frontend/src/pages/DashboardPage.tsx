@@ -209,26 +209,33 @@ export function DashboardPage() {
     queryKey: ['system-info'],
     queryFn: () => systemApi.getSystemInfo(),
   });
-  const { data: usersPage } = useQuery({
-    queryKey: ['dashboard-users-total'],
-    queryFn: () => usersApi.listUsers({ page: 1, pageSize: 1 }),
+  const { data: userStats } = useQuery({
+    queryKey: ['dashboard-user-stats'],
+    queryFn: usersApi.getUserStats,
+  });
+  // 计数走统计接口（全量准确）；列表只用于最近活跃、离线网关等明细，服务端单页上限 100 条。
+  const { data: peerStats } = useQuery({
+    queryKey: ['dashboard-peer-stats'],
+    queryFn: peersApi.getAdminPeerStats,
+    refetchInterval: 10_000,
   });
   const { data: peersPage } = useQuery({
     queryKey: ['dashboard-peers'],
-    queryFn: () => peersApi.listAdminPeers({ page: 1, pageSize: 500 }),
+    queryFn: () => peersApi.listAdminPeers({ page: 1, pageSize: 100 }),
     refetchInterval: 10_000,
   });
 
   const peers: AdminPeerView[] = useMemo(() => peersPage?.items ?? [], [peersPage?.items]);
-  const onlineCount = peers.filter((p) => p.status === 'online').length;
-  const offlineCount = peers.filter((p) => p.status === 'offline').length;
-  const gatewayCount = peers.filter((p) => (p.routedSubnets ?? []).length > 0).length;
+  const onlineCount = peerStats?.online ?? 0;
+  const offlineCount = peerStats?.offline ?? 0;
+  const gatewayCount = peerStats?.siteGateway ?? 0;
+  const peerTotal = peerStats?.total ?? 0;
   const routeCount =
     (system?.serverRoutes ?? []).length +
     peers.reduce((sum, peer) => sum + (peer.routedSubnets ?? []).length, 0);
   const todayThreshold = dayjs().subtract(24, 'hour').valueOf();
   const newTodayCount = peers.filter((p) => p.createdAt >= todayThreshold).length;
-  const healthScore = compactPercent(onlineCount, peers.length);
+  const healthScore = compactPercent(onlineCount, peerTotal);
 
   const staleOfflineGateways = useMemo(
     () => {
@@ -259,7 +266,7 @@ export function DashboardPage() {
   const headlineStatus =
     staleOfflineGateways.length > 0
       ? `${staleOfflineGateways.length} 个站点网关离线超过 ${OFFLINE_ALERT_MINUTES} 分钟`
-      : peers.length > 0
+      : peerTotal > 0
         ? '接入面运行正常'
         : '等待节点接入';
   const topRiskOfflineMinutes = topRisk?.lastSeenAt
@@ -295,7 +302,7 @@ export function DashboardPage() {
           <div>
             <div className="dashboard-status-title">{headlineStatus}</div>
             <div className="dashboard-status-note">
-              {peersPage ? `${onlineCount}/${peers.length} 个节点在线，在线率 ${healthScore}%` : '正在加载节点状态'}
+              {peerStats ? `${onlineCount}/${peerTotal} 个节点在线，在线率 ${healthScore}%` : '正在加载节点状态'}
             </div>
           </div>
         </div>
@@ -338,7 +345,7 @@ export function DashboardPage() {
         <Col xs={12} xl={6}>
           <MetricCard
             label="用户总数"
-            value={usersPage?.total ?? '—'}
+            value={userStats?.total ?? '—'}
             note="已创建账号"
             icon={<TeamOutlined />}
             tone="blue"
@@ -347,7 +354,7 @@ export function DashboardPage() {
         <Col xs={12} xl={6}>
           <MetricCard
             label="在线节点"
-            value={peersPage ? onlineCount : '—'}
+            value={peerStats ? onlineCount : '—'}
             note={`${offlineCount} 个离线`}
             icon={<ApiOutlined />}
             tone="green"
@@ -356,7 +363,7 @@ export function DashboardPage() {
         <Col xs={12} xl={6}>
           <MetricCard
             label="站点网关"
-            value={peersPage ? gatewayCount : '—'}
+            value={peerStats ? gatewayCount : '—'}
             note={`${routeCount} 条可路由网段`}
             icon={<ClusterOutlined />}
             tone="amber"
