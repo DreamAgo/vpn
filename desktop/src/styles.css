@@ -978,9 +978,27 @@ button:disabled {
 
 .login-content {
   min-width: 0;
+  /* 窗口固定 360×560 且外壳 overflow:hidden；HTTP 提示或错误信息撑高时在此区域内滚动，
+     否则登录按钮会被挤出窗口而无法点击。 */
+  min-height: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.login-content > * {
+  flex-shrink: 0;
+}
+
+.http-warning {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .login-copy {
