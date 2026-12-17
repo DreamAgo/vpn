@@ -35,8 +35,26 @@ export const http = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
-// 请求拦截：camelCase → snake_case + 注入 token
+/** 与服务端 `METHOD_OVERRIDE_HEADER` 一致。 */
+export const METHOD_OVERRIDE_HEADER = 'X-HTTP-Method-Override';
+
+/**
+ * 部分 CDN（如阿里云 CDN）会直接以 400 拒绝 PATCH，请求到不了服务端。
+ * PATCH 统一改为 POST + 方法覆盖头发送，由服务端在路由前还原。
+ */
+export const tunnelPatchMethod = <T extends { method?: string; headers: { set: (k: string, v: string) => unknown } }>(
+  config: T,
+): T => {
+  if (config.method?.toLowerCase() === 'patch') {
+    config.method = 'post';
+    config.headers.set(METHOD_OVERRIDE_HEADER, 'PATCH');
+  }
+  return config;
+};
+
+// 请求拦截：PATCH 方法覆盖 + camelCase → snake_case + 注入 token
 http.interceptors.request.use((config) => {
+  tunnelPatchMethod(config);
   if (accessToken) {
     config.headers.Authorization = `Bearer ${accessToken}`;
   }
