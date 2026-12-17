@@ -121,18 +121,14 @@ async fn run(
     std::fs::create_dir_all(&config.data_dir).context("创建数据目录失败")?;
     let ha = vpn_server::controller_ha::HaConfig::from_env()?;
     let pool_options = SqlitePoolOptions::new().max_connections(8);
-    let pool = match &ha {
-        // 主备复制要求 WAL；单控制器保持原有连接方式不变。
-        Some(_) => {
-            pool_options
-                .connect_with(vpn_server::controller_ha::database_options(
-                    &config.database_url,
-                )?)
-                .await
-        }
-        None => pool_options.connect(&config.database_url).await,
-    }
-    .with_context(|| format!("连接数据库 {} 失败", config.database_url))?;
+    // 单控制器和主备一律使用 WAL：网关每秒同步、客户端心跳频繁写库，
+    // WAL 下读写互不阻塞，主备复制（Litestream）也依赖 WAL。
+    let pool = pool_options
+        .connect_with(vpn_server::controller_ha::database_options(
+            &config.database_url,
+        )?)
+        .await
+        .with_context(|| format!("连接数据库 {} 失败", config.database_url))?;
     sqlx::migrate!("../../migrations")
         .run(&pool)
         .await

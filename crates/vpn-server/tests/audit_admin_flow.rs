@@ -520,3 +520,55 @@ async fn revoked_refresh_is_attributed_without_recording_credentials() {
     assert_eq!(row["username"], "admin");
     assert!(!logs.to_string().contains(refresh));
 }
+
+#[tokio::test]
+async fn high_frequency_cluster_client_calls_are_not_audited() {
+    let (app, _tmp, access, _admin_id) = setup_admin().await;
+    let (status, body) = req(
+        &app,
+        "POST",
+        "/api/v1/peers/register",
+        Some(json!({ "wg_public_key": "PK_CLUSTER_NOISE", "device_name": "Laptop" })),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register body: {body}");
+
+    // 客户端每隔几秒自动调用；无论成功与否都不应写入审计。
+    for path in ["/api/v1/cluster/candidates", "/api/v1/cluster/confirm"] {
+        for _ in 0..3 {
+            req(
+                &app,
+                "POST",
+                path,
+                Some(json!({ "wg_public_key": "PK_CLUSTER_NOISE" })),
+                Some(&access),
+            )
+            .await;
+        }
+    }
+
+    let (status, logs) = req(
+        &app,
+        "GET",
+        "/api/v1/admin/audit-logs?page_size=100",
+        None,
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "audit body: {logs}");
+    let resources: Vec<&str> = logs["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["resource"].as_str())
+        .collect();
+    assert!(
+        resources.contains(&"/api/v1/peers/register"),
+        "普通写操作仍应审计: {resources:?}"
+    );
+    assert!(
+        !resources.iter().any(|r| r.starts_with("/api/v1/cluster/")),
+        "集群高频接口不应审计: {resources:?}"
+    );
+}

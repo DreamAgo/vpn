@@ -40,6 +40,15 @@ pub fn client_ip(
     }
     Some(peer.to_string())
 }
+/// 客户端自动发起的高频机器接口：每台设备每隔几秒调用一次，不是人为操作，
+/// 记录下来只会撑大审计表（生产上曾占全部审计记录的 99.98%）。
+/// `cluster/connect` 会变更网关归属，仍然审计。
+const UNAUDITED_PATHS: &[&str] = &[
+    "/api/v1/peers/heartbeat",
+    "/api/v1/cluster/confirm",
+    "/api/v1/cluster/candidates",
+];
+
 fn is_audited_method(method: &Method) -> bool {
     matches!(
         method,
@@ -50,7 +59,7 @@ fn is_audited_method(method: &Method) -> bool {
 pub async fn audit_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     if (!is_audited_method(req.method()) && path != "/api/v1/admin/backup")
-        || path == "/api/v1/peers/heartbeat"
+        || UNAUDITED_PATHS.contains(&path.as_str())
     {
         return next.run(req).await;
     }

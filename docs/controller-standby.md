@@ -71,7 +71,7 @@
 6. **Litestream：**
    - 主机安装 Litestream v0.3.x，使用 `litestream.primary.yml` 并 `systemctl enable --now litestream`；
    - 备机创建 `litestream` 用户和 `/var/lib/vpn-replica`，并授权主机的 SSH 公钥；
-   - Litestream 依赖 WAL 模式。现有单控制器数据库通常是回滚日志模式（`journal_mode=delete`）。设置 `VPN_CONTROLLER_NODE_ID` 后，控制器以 WAL 模式打开数据库并持久切换，所以要**先按第 7 步重启主机，再启动 Litestream**。
+   - Litestream 依赖 WAL 模式。控制器启动时会以 WAL 模式打开数据库并持久切换（较早版本的单控制器数据库可能还是回滚日志模式 `journal_mode=delete`），所以要**先按第 7 步重启主机，再启动 Litestream**。
    - 切到 WAL 后，停服备份要同时复制 `vpn.db`、`vpn.db-wal`、`vpn.db-shm`（正常停止时会合并回主文件）。管理后台的备份导出不受影响。
 7. **首次启动：** 主机重启 `vpn-server` 后，日志出现"控制器以活动身份启动"（代际 1）。之后用 `curl https://<主>/api/v1/controller/status` 确认响应 `active: true`。备机此时不启动服务。
 8. **客户端：** 新版客户端在下一次请求时学习全部控制地址：

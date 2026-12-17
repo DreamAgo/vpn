@@ -127,15 +127,18 @@ async fn store(pool: &SqlitePool, record: &ActiveRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Connection options for a replicated controller database. Litestream ships
-/// the WAL, so the database must be in WAL mode (existing single-controller
-/// databases may still use the rollback journal). WAL is persistent: the
-/// standby restored from the replica stays in WAL mode.
+/// Connection options for the controller database (single or replicated).
+/// Litestream ships the WAL, so a replicated database must be in WAL mode; a
+/// single controller benefits too: readers no longer block the once-a-second
+/// gateway syncs and heartbeats, and `synchronous=NORMAL` is crash-safe in WAL
+/// mode while avoiding an fsync per commit. WAL is persistent: an existing
+/// rollback-journal database is converted on first open.
 pub fn database_options(url: &str) -> anyhow::Result<sqlx::sqlite::SqliteConnectOptions> {
     use std::str::FromStr;
     Ok(sqlx::sqlite::SqliteConnectOptions::from_str(url)
         .with_context(|| format!("数据库地址无效：{url}"))?
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5)))
 }
 
