@@ -16,6 +16,44 @@ use crate::{handlers, middleware, state::AppState};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
+/// 方法覆盖请求头：部分 CDN（如阿里云 CDN）会直接以 400 拒绝 PATCH，
+/// 前端改用 `POST` + 该请求头，由服务端在路由前还原真实方法。
+pub const METHOD_OVERRIDE_HEADER: &str = "x-http-method-override";
+
+/// 带方法覆盖的完整 HTTP 服务（供 `axum::serve` 使用）。
+pub type HttpService =
+    tower::util::MapRequest<Router, fn(axum::extract::Request) -> axum::extract::Request>;
+
+/// 在路由之外包一层方法覆盖。
+///
+/// `Router::layer` 中的中间件在路由（含方法匹配）之后才执行，改写方法必须包在 Router 外层。
+pub fn with_method_override(router: Router) -> HttpService {
+    tower::ServiceExt::map_request(router, apply_method_override as fn(_) -> _)
+}
+
+/// 仅当原始方法为 POST 且覆盖值为 PATCH/PUT/DELETE 时改写方法；请求头总会被移除。
+/// 自定义请求头会触发跨域预检，普通表单无法携带，因此不扩大 CSRF 面。
+pub fn apply_method_override(mut request: axum::extract::Request) -> axum::extract::Request {
+    let Some(value) = request.headers_mut().remove(METHOD_OVERRIDE_HEADER) else {
+        return request;
+    };
+    if request.method() != axum::http::Method::POST {
+        return request;
+    }
+    let method = match value
+        .to_str()
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Ok("PATCH") => axum::http::Method::PATCH,
+        Ok("PUT") => axum::http::Method::PUT,
+        Ok("DELETE") => axum::http::Method::DELETE,
+        _ => return request,
+    };
+    *request.method_mut() = method;
+    request
+}
+
 /// 构造完整的 Axum Router（含中间件链）。
 ///
 /// 中间件执行顺序（请求路径）：
@@ -341,6 +379,63 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    fn post_with_override(uri: &str, value: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("POST").uri(uri);
+        if let Some(value) = value {
+            builder = builder.header(METHOD_OVERRIDE_HEADER, value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn method_override_only_rewrites_post_to_allowed_methods() {
+        let patched = apply_method_override(post_with_override("/x", Some(" patch ")));
+        assert_eq!(patched.method(), axum::http::Method::PATCH);
+        assert!(!patched.headers().contains_key(METHOD_OVERRIDE_HEADER));
+        assert_eq!(
+            apply_method_override(post_with_override("/x", Some("DELETE"))).method(),
+            axum::http::Method::DELETE
+        );
+        let unknown = apply_method_override(post_with_override("/x", Some("CONNECT")));
+        assert_eq!(unknown.method(), axum::http::Method::POST);
+        assert!(!unknown.headers().contains_key(METHOD_OVERRIDE_HEADER));
+
+        let get = Request::builder()
+            .method("GET")
+            .uri("/x")
+            .header(METHOD_OVERRIDE_HEADER, "PATCH")
+            .body(Body::empty())
+            .unwrap();
+        let get = apply_method_override(get);
+        assert_eq!(get.method(), axum::http::Method::GET);
+        assert!(!get.headers().contains_key(METHOD_OVERRIDE_HEADER));
+    }
+
+    #[tokio::test]
+    async fn method_override_reaches_patch_route_before_routing() {
+        // 路由只接受 PATCH：若覆盖发生在路由之后，POST 会得到 405。
+        let router = || Router::new().route("/r", patch(|| async { "patched" }));
+        let body = |response: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+
+        let plain = with_method_override(router())
+            .oneshot(post_with_override("/r", None))
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), 405);
+
+        let overridden = with_method_override(router())
+            .oneshot(post_with_override("/r", Some("PATCH")))
+            .await
+            .unwrap();
+        assert_eq!(overridden.status(), 200);
+        assert_eq!(body(overridden).await, "patched");
+    }
 
     #[tokio::test]
     async fn health_endpoint_returns_200() {
