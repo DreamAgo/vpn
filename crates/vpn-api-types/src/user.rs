@@ -76,6 +76,20 @@ pub struct CreateUserResponse {
     pub initial_password: String,
 }
 
+/// admin 用户页顶部计数卡片（`GET /api/v1/admin/users/stats`）。
+/// 各项与列表同名筛选条件的 `total` 完全一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UserStats {
+    /// 全部用户（不加筛选）。
+    pub total: u64,
+    /// `presence=online`：至少一台终端在线。
+    pub online: u64,
+    /// `status=disabled`。
+    pub disabled: u64,
+    /// `grant=expired`：有过审批授权但已全部到期。
+    pub grant_expired: u64,
+}
+
 /// 用户列表查询参数（GET /admin/users 的 query string）。
 ///
 /// 所有筛选条件均为可选且按 AND 组合；时间参数为 unix ms（含边界）。

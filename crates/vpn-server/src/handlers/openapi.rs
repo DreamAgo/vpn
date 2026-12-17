@@ -246,6 +246,13 @@ pub async fn openapi_json() -> Json<Value> {
                     }
                 }
             },
+            "/api/v1/admin/users/stats": {
+                "get": {
+                    "tags": ["Users"],
+                    "summary": "用户计数（全部 / 终端在线 / 已禁用 / 审批已到期），与列表同名筛选的 total 一致",
+                    "responses": { "200": { "$ref": "#/components/responses/Envelope" } }
+                }
+            },
             "/api/v1/admin/users": {
                 "get": {
                     "tags": ["Users"],
@@ -402,6 +409,13 @@ pub async fn openapi_json() -> Json<Value> {
                             "content": { "text/plain": { "schema": { "type": "string" } } }
                         }
                     }
+                }
+            },
+            "/api/v1/admin/peers/stats": {
+                "get": {
+                    "tags": ["AdminPeers"],
+                    "summary": "节点计数（全部 / 在线 / 离线 / 站点网关），与列表同名筛选的 total 一致",
+                    "responses": { "200": { "$ref": "#/components/responses/Envelope" } }
                 }
             },
             "/api/v1/admin/peers": {

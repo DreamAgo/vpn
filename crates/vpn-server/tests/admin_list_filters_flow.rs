@@ -458,3 +458,63 @@ async fn audit_log_ip_and_keyword_filters() {
     let (_, body) = get(&app, "/api/v1/admin/audit-logs?keyword=login_f", &access).await;
     assert_eq!(names(&body, "id"), ["a2"]);
 }
+
+async fn list_total(app: &axum::Router, access: &str, uri: &str) -> Value {
+    let (status, body) = get(app, uri, access).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body["data"]["total"].clone()
+}
+
+/// 统计接口与列表对应筛选的 total 一致（顶部计数卡片由一次请求取代四次 page_size=1）。
+#[tokio::test]
+async fn admin_stats_match_list_totals() {
+    let (app, _pool, _tmp, access) = setup().await;
+
+    let (status, body) = get(&app, "/api/v1/admin/users/stats", &access).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stats = &body["data"];
+    assert_eq!(
+        *stats,
+        json!({ "total": 4, "online": 1, "disabled": 1, "grant_expired": 1 })
+    );
+    for (field, query) in [
+        ("total", ""),
+        ("online", "presence=online"),
+        ("disabled", "status=disabled"),
+        ("grant_expired", "grant=expired"),
+    ] {
+        let uri = format!("/api/v1/admin/users?page_size=1&{query}");
+        assert_eq!(
+            stats[field],
+            list_total(&app, &access, &uri).await,
+            "{field}"
+        );
+    }
+
+    let (status, body) = get(&app, "/api/v1/admin/peers/stats", &access).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stats = &body["data"];
+    assert_eq!(
+        *stats,
+        json!({ "total": 3, "online": 1, "offline": 1, "site_gateway": 1 })
+    );
+    for (field, query) in [
+        ("total", ""),
+        ("online", "status=online"),
+        ("offline", "status=offline"),
+        ("site_gateway", "site_gateway=yes"),
+    ] {
+        let uri = format!("/api/v1/admin/peers?page_size=1&{query}");
+        assert_eq!(
+            stats[field],
+            list_total(&app, &access, &uri).await,
+            "{field}"
+        );
+    }
+
+    // 未携带管理员令牌不可访问。
+    for uri in ["/api/v1/admin/users/stats", "/api/v1/admin/peers/stats"] {
+        let (status, _) = get(&app, uri, "invalid-token").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}

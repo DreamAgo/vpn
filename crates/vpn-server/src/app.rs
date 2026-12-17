@@ -239,6 +239,10 @@ pub fn build_router(state: AppState) -> Router {
                 post(handlers::users::create_user).get(handlers::users::list_users),
             )
             .route(
+                "/api/v1/admin/users/stats",
+                get(handlers::users::user_stats),
+            )
+            .route(
                 "/api/v1/admin/users/{id}",
                 patch(handlers::users::update_user).delete(handlers::users::delete_user),
             )
@@ -302,6 +306,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/v1/admin/peers",
                 get(handlers::peers::list_admin_peers),
+            )
+            .route(
+                "/api/v1/admin/peers/stats",
+                get(handlers::peers::admin_peer_stats),
             )
             .route(
                 "/api/v1/admin/peers/{id}",

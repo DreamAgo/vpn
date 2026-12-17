@@ -20,7 +20,7 @@ import {
   WifiOutlined,
   ClockCircleOutlined,
 } from '@ant-design/icons';
-import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 
@@ -327,19 +327,17 @@ export function UsersPage() {
     placeholderData: keepPreviousData,
   });
 
-  // 指标卡：用 page_size=1 只取 total，开销很小。
+  // 指标卡：一次请求取回全部计数（列表的 queryKey 前缀相同，刷新时一并失效）。
   const statDefs = [
-    { key: 'all', label: '全部用户', icon: <UserOutlined />, query: {}, patch: {} },
-    { key: 'online', label: '终端在线', icon: <WifiOutlined />, query: { presence: 'online' }, patch: { presence: 'online' } },
-    { key: 'disabled', label: '已禁用', icon: <StopOutlined />, query: { status: 'disabled' }, patch: { status: 'disabled' } },
-    { key: 'expired', label: '审批已到期', icon: <ClockCircleOutlined />, query: { grant: 'expired' }, patch: { grant: 'expired' } },
+    { key: 'total', label: '全部用户', icon: <UserOutlined />, patch: {} },
+    { key: 'online', label: '终端在线', icon: <WifiOutlined />, patch: { presence: 'online' } },
+    { key: 'disabled', label: '已禁用', icon: <StopOutlined />, patch: { status: 'disabled' } },
+    { key: 'grantExpired', label: '审批已到期', icon: <ClockCircleOutlined />, patch: { grant: 'expired' } },
   ] as const;
-  const stats = useQueries({
-    queries: statDefs.map((def) => ({
-      queryKey: ['users', 'stat', def.key],
-      queryFn: () => usersApi.listUsers({ ...def.query, page: 1, pageSize: 1 }),
-      staleTime: 15_000,
-    })),
+  const stats = useQuery({
+    queryKey: ['users', 'stats'],
+    queryFn: usersApi.getUserStats,
+    staleTime: 15_000,
   });
 
   const refresh = () => {
@@ -542,23 +540,23 @@ export function UsersPage() {
       />
 
       <div className="stat-strip">
-        {statDefs.map((def, i) => {
-          const active = def.key === 'all'
+        {statDefs.map((def) => {
+          const active = def.key === 'total'
             ? filters.activeCount === 0
-            : Object.entries(def.query).every(([k, v]) => values[k] === v);
+            : Object.entries(def.patch).every(([k, v]) => values[k] === v);
           return (
             <button
               key={def.key}
               type="button"
               className={`stat-chip${active ? ' is-active' : ''}`}
               onClick={() => {
-                if (def.key === 'all') filters.reset();
-                else if (active) filters.set(Object.fromEntries(Object.keys(def.query).map((k) => [k, undefined])));
+                if (def.key === 'total') filters.reset();
+                else if (active) filters.set(Object.fromEntries(Object.keys(def.patch).map((k) => [k, undefined])));
                 else filters.set(def.patch);
               }}
             >
               <span className="stat-chip-label">{def.icon}{def.label}</span>
-              <span className="stat-chip-value">{stats[i].data?.total ?? '—'}</span>
+              <span className="stat-chip-value">{stats.data?.[def.key] ?? '—'}</span>
             </button>
           );
         })}

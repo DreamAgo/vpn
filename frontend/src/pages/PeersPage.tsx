@@ -18,7 +18,7 @@ import {
   WifiOutlined,
   PartitionOutlined,
 } from '@ant-design/icons';
-import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 
@@ -27,7 +27,7 @@ import { groupsApi } from '@/services/groups';
 import { clusterApi, clusterGatewaysQueryKey } from '@/services/cluster';
 import { ApiError } from '@/services/http';
 import { ErrorCodes } from '@/types/api';
-import type { AdminPeerQuery, AdminPeerView } from '@/types/api';
+import type { AdminPeerQuery, AdminPeerStats, AdminPeerView } from '@/types/api';
 import { NodeStatusDot } from '@/components/NodeStatusDot';
 import { EmptyStateWithAction } from '@/components/EmptyStateWithAction';
 import { EditPeerRoutesModal } from '@/components/EditPeerRoutesModal';
@@ -155,18 +155,17 @@ export function PeersPage() {
     refetchInterval: 10_000,
   });
 
-  const statDefs: { key: string; label: string; icon: React.ReactNode; query: FilterValues }[] = [
-    { key: 'all', label: '全部节点', icon: <ApiOutlined />, query: {} },
+  const statDefs: { key: keyof AdminPeerStats; label: string; icon: React.ReactNode; query: FilterValues }[] = [
+    { key: 'total', label: '全部节点', icon: <ApiOutlined />, query: {} },
     { key: 'online', label: '在线', icon: <WifiOutlined />, query: { status: 'online' } },
     { key: 'offline', label: '离线', icon: <DisconnectOutlined />, query: { status: 'offline' } },
-    { key: 'site', label: '站点网关', icon: <PartitionOutlined />, query: { siteGateway: 'yes' } },
+    { key: 'siteGateway', label: '站点网关', icon: <PartitionOutlined />, query: { siteGateway: 'yes' } },
   ];
-  const stats = useQueries({
-    queries: statDefs.map((def) => ({
-      queryKey: ['peers', 'stat', def.key],
-      queryFn: () => peersApi.listAdminPeers({ ...def.query, page: 1, pageSize: 1 }),
-      refetchInterval: 15_000,
-    })),
+  // 指标卡：一次请求取回全部计数（列表的 queryKey 前缀相同，刷新时一并失效）。
+  const stats = useQuery({
+    queryKey: ['peers', 'stats'],
+    queryFn: peersApi.getAdminPeerStats,
+    refetchInterval: 15_000,
   });
 
   const refresh = () => {
@@ -405,7 +404,7 @@ export function PeersPage() {
       />
 
       <div className="stat-strip">
-        {statDefs.map((def, i) => {
+        {statDefs.map((def) => {
           const entries = Object.entries(def.query);
           const active = entries.length === 0
             ? filters.activeCount === 0
@@ -422,7 +421,7 @@ export function PeersPage() {
               }}
             >
               <span className="stat-chip-label">{def.icon}{def.label}</span>
-              <span className="stat-chip-value">{stats[i].data?.total ?? '—'}</span>
+              <span className="stat-chip-value">{stats.data?.[def.key] ?? '—'}</span>
             </button>
           );
         })}
