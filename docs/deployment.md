@@ -63,6 +63,18 @@ sudo VPN_HTTPS=true VPN_DOMAIN=vpn.example.com \
 
 升级后服务端会把旧 `network_settings_v2`（或更早的 v1 MTU）迁移到 `network_settings_v3`，并仅在 v3 不存在时用数据面环境变量初始化基础 VPN、混淆、MTU 和 DNS。之后请在管理后台“网络设置”页面调整；非秘密环境变量不会覆盖已保存值。基础 VPN/混淆修改保存后，可在网络设置页面点击“重启并应用”（Linux/macOS 服务端支持）；在线连接会暂时中断，页面自动检查配置是否生效，LAN 路由和 DNS 转发规则热更新，MTU 与客户端 DNS 在下一次连接或重连时生效。混淆 PSK 仍只由 `VPN_OBFS_PSK` 提供。内置 DNS 的 UDP/TCP 53 只绑定 VPN 网关，不要添加 Docker 公网端口映射。
 
+### 数据库：WAL 模式与磁盘回收
+
+- 控制器统一以 WAL 模式打开 SQLite（`synchronous=NORMAL`）。已有的回滚日志数据库会在首次启动时自动转换。网关每秒同步、客户端心跳都会频繁写库，WAL 下读写互不阻塞。
+- 停服备份要同时复制 `vpn.db`、`vpn.db-wal`、`vpn.db-shm`。服务正常停止时，WAL 会合并回 `vpn.db`。管理后台的备份导出不受影响。
+- 迁移 `20261217100000_audit_noise_cleanup` 会清掉历史上客户端高频接口（`cluster/confirm`、`cluster/candidates`）产生的审计记录。生产实测约 155 万行，迁移耗时约 2 秒。释放的空间进入空闲页，文件大小不变。升级后可在维护窗口执行一次压缩，期间服务停止几秒到几十秒：
+
+  ```bash
+  sudo /usr/lib/vpn-server/compact-database.sh
+  ```
+
+  脚本会先备份再执行 `VACUUM` 和完整性检查，然后启动服务并做健康检查；任一步失败都会自动恢复原文件。数据库位置、服务名不是默认值时，用环境变量 `DB`、`SERVICE`、`HEALTH` 指定。
+
 ## 健康检查
 
 - `GET /health` 返回 200 表示进程存活（compose 已配置 healthcheck）。
