@@ -1387,7 +1387,7 @@ function LoginView({
             />
           </Field>
           {server.trim().toLowerCase().startsWith("http://") && (
-            <div role="status">HTTP 会明文传输密码、令牌和密钥，请仅在可信网络中使用。</div>
+            <div role="status" className="http-warning">HTTP 会明文传输密码、令牌和密钥，请仅在可信网络中使用。</div>
           )}
           <Field label="用户名">
             <input
