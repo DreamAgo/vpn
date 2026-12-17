@@ -1595,16 +1595,19 @@ impl Cluster {
         let start = Instant::now();
         let default = self.default_gateway().await?;
         let rows = self.remote_routes(&default, now, Some(id)).await?;
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        for row in &rows {
-            sqlx::query("UPDATE cluster_remote_leases SET issued_until=? WHERE vpn_ip=?")
-                .bind(now + LEASE_MS)
-                .bind(&row.vpn_ip)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
+        // 一条语句续期本网关的全部租约（原为每行一条 UPDATE 的事务）。
+        if !rows.is_empty() {
+            let mut renew = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "UPDATE cluster_remote_leases SET issued_until=",
+            );
+            renew.push_bind(now + LEASE_MS).push(" WHERE vpn_ip IN (");
+            let mut ips = renew.separated(",");
+            for row in &rows {
+                ips.push_bind(&row.vpn_ip);
+            }
+            renew.push(")");
+            renew.build().execute(&self.pool).await.map_err(db)?;
         }
-        tx.commit().await.map_err(db)?;
         for row in &rows {
             runtime.fences.insert(
                 row.vpn_ip.clone(),
@@ -1956,6 +1959,25 @@ mod tests {
         assert_eq!(issued.peers.len(), 1);
         assert_eq!(issued.peers[0].vpn_ip, initial.vpn_ip);
         assert!(issued.peers[0].ttl_ms <= 10_000);
+        // 再次同步：租约批量续期，但期望的中转状态未变，不重写路由与 nft。
+        let (before,): (i64,) =
+            sqlx::query_as("SELECT issued_until FROM cluster_remote_leases WHERE vpn_ip=?")
+                .bind(&initial.vpn_ip)
+                .fetch_one(&cluster.pool)
+                .await
+                .unwrap();
+        let installs = cluster.transit.install_count();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let again = cluster.sync("edge", TOKEN, request(None)).await.unwrap();
+        assert_eq!(again.peers.len(), 1);
+        let (after,): (i64,) =
+            sqlx::query_as("SELECT issued_until FROM cluster_remote_leases WHERE vpn_ip=?")
+                .bind(&initial.vpn_ip)
+                .fetch_one(&cluster.pool)
+                .await
+                .unwrap();
+        assert!(after > before, "租约应被续期：{before} -> {after}");
+        assert_eq!(cluster.transit.install_count(), installs);
         cluster
             .confirm("user", &a.wg_public_key, Some(SECRET_A), "edge", 2, None)
             .await
