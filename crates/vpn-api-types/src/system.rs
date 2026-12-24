@@ -346,14 +346,76 @@ impl DataPlaneSettings {
     }
 }
 
-fn validate_dns_upstream(upstream: &str) -> Result<(), String> {
-    let address: std::net::SocketAddr = upstream
-        .parse()
-        .map_err(|_| format!("DNS 上游必须是 IP:端口，当前为 {upstream}"))?;
-    if !address.is_ipv4() || address.port() != 53 {
-        return Err(format!("DNS 上游必须是 IPv4:53：{upstream}"));
+/// DNS 上游地址。明文上游为 `IPv4:53`，加密上游为 `tls://主机[:端口]`（DoT）
+/// 或 `https://主机[:端口]/路径`（DoH），主机可以是 IPv4 或完整域名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsUpstream {
+    Plain(std::net::SocketAddr),
+    Tls { host: String, port: u16 },
+    Https { host: String, url: String },
+}
+
+impl DnsUpstream {
+    /// 上游直接写成 IP 时返回该地址；写成域名时返回 `None`。
+    pub fn ip(&self) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Plain(address) => Some(address.ip()),
+            Self::Tls { host, .. } | Self::Https { host, .. } => host.parse().ok(),
+        }
     }
-    Ok(())
+}
+
+impl std::str::FromStr for DnsUpstream {
+    type Err = String;
+
+    fn from_str(upstream: &str) -> Result<Self, Self::Err> {
+        let invalid = || {
+            format!(
+                "DNS 上游必须是 IPv4:53、tls://主机[:端口] 或 https://主机[:端口]/路径，当前为 {upstream}"
+            )
+        };
+        // 逗号是环境变量与后台输入框的分隔符，不允许出现在地址中。
+        if upstream.len() > 512 || upstream.chars().any(|c| !c.is_ascii_graphic() || c == ',') {
+            return Err(invalid());
+        }
+        if let Some(authority) = upstream.strip_prefix("tls://") {
+            let (host, port) = parse_authority(authority, 853).ok_or_else(invalid)?;
+            return Ok(Self::Tls { host, port });
+        }
+        if let Some(rest) = upstream.strip_prefix("https://") {
+            let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
+            // 只使用 POST，不支持 RFC 8484 的 `{?dns}` URI 模板。
+            if path.is_empty() || path.contains(['#', '{', '}']) {
+                return Err(invalid());
+            }
+            let (host, port) = parse_authority(authority, 443).ok_or_else(invalid)?;
+            let url = format!("https://{host}:{port}/{path}");
+            return Ok(Self::Https { host, url });
+        }
+        upstream.parse().map(Self::Plain).map_err(|_| invalid())
+    }
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok().filter(|port| *port > 0)?),
+        None => (authority, default_port),
+    };
+    // 形如 1.2.3 或 1.2.3.999 的主机不能被当作域名。
+    let numeric = host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if numeric {
+        return Some((host.parse::<Ipv4Addr>().ok()?.to_string(), port));
+    }
+    Some((normalize_dns_domain(host).ok()?, port))
+}
+
+fn validate_dns_upstream(upstream: &str) -> Result<(), String> {
+    match upstream.parse()? {
+        DnsUpstream::Plain(address) if !address.is_ipv4() || address.port() != 53 => {
+            Err(format!("明文 DNS 上游必须是 IPv4:53：{upstream}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_unique_domains<'a>(
@@ -822,6 +884,63 @@ mod tests {
         let mut invalid = valid;
         invalid.default_upstreams = vec!["223.5.5.5:5353".into()];
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn dns_upstream_accepts_plain_dot_and_doh_only() {
+        let tls = |host: &str, port| DnsUpstream::Tls {
+            host: host.into(),
+            port,
+        };
+        let https = |host: &str, url: &str| DnsUpstream::Https {
+            host: host.into(),
+            url: url.into(),
+        };
+        for (input, expected) in [
+            (
+                "223.5.5.5:53",
+                DnsUpstream::Plain("223.5.5.5:53".parse().unwrap()),
+            ),
+            ("tls://223.5.5.5", tls("223.5.5.5", 853)),
+            ("tls://DNS.alidns.com:8853", tls("dns.alidns.com", 8853)),
+            (
+                "https://223.5.5.5/dns-query",
+                https("223.5.5.5", "https://223.5.5.5:443/dns-query"),
+            ),
+            (
+                "https://doh.pub:8443/dns-query?x=1",
+                https("doh.pub", "https://doh.pub:8443/dns-query?x=1"),
+            ),
+        ] {
+            assert_eq!(input.parse::<DnsUpstream>().unwrap(), expected, "{input}");
+            assert!(validate_dns_upstream(input).is_ok(), "{input}");
+        }
+        for input in [
+            "",
+            "223.5.5.5",
+            "223.5.5.5:853",
+            "[2400:3200::1]:53",
+            "tls://",
+            "tls://223.5.5.5:0",
+            "tls://223.5.5.5:70000",
+            "tls://223.5.5.999",
+            "tls://localhost",
+            "tls://223.5.5.5/path",
+            "http://223.5.5.5/dns-query",
+            "https://223.5.5.5",
+            "https://223.5.5.5/",
+            "https://user@dns.alidns.com/dns-query",
+            "https://dns.google/dns-query{?dns}",
+            "https://dns.google/a,b",
+            "https://dns.google/a b",
+        ] {
+            assert!(validate_dns_upstream(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            "tls://10.8.0.1".parse::<DnsUpstream>().unwrap().ip(),
+            Some("10.8.0.1".parse().unwrap())
+        );
+        assert_eq!("tls://dot.pub".parse::<DnsUpstream>().unwrap().ip(), None);
     }
 
     #[test]

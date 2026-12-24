@@ -19,9 +19,10 @@ use tokio::{
     sync::{Mutex, RwLock, Semaphore},
     time::timeout,
 };
-use vpn_api_types::system::{normalize_dns_domain, ClientDnsMode, DnsNetworkSettings};
+use vpn_api_types::system::{normalize_dns_domain, ClientDnsMode, DnsNetworkSettings, DnsUpstream};
 
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+use crate::dns_upstream::UpstreamClient;
+
 const TCP_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DNS_PACKET: usize = 65_535;
 const CACHE_LIMIT: usize = 2_048;
@@ -98,6 +99,7 @@ pub struct DnsServer {
     settings: Arc<RwLock<DnsNetworkSettings>>,
     cache: Arc<Mutex<DnsCache>>,
     concurrency: Arc<Semaphore>,
+    upstreams: Arc<UpstreamClient>,
 }
 
 impl DnsServer {
@@ -112,6 +114,7 @@ impl DnsServer {
             settings,
             cache: Arc::new(Mutex::new(DnsCache::default())),
             concurrency: Arc::new(Semaphore::new(256)),
+            upstreams: Arc::new(UpstreamClient::new()?),
         })
     }
 
@@ -288,10 +291,10 @@ impl DnsServer {
         }
 
         for upstream in upstreams {
-            let Ok(address) = upstream.parse::<SocketAddr>() else {
+            let Ok(parsed) = upstream.parse::<DnsUpstream>() else {
                 continue;
             };
-            match query_upstream(raw, address).await {
+            match self.upstreams.query(raw, &parsed).await {
                 Ok(packet) => {
                     let Ok(response) = Message::from_vec(&packet) else {
                         continue;
@@ -307,7 +310,7 @@ impl DnsServer {
                         response.response_code,
                         ResponseCode::NoError | ResponseCode::NXDomain
                     ) {
-                        tracing::warn!(upstream = %address, code = ?response.response_code, "DNS 上游返回错误，尝试下一个");
+                        tracing::warn!(%upstream, code = ?response.response_code, "DNS 上游返回错误，尝试下一个");
                         continue;
                     }
                     if let Some(ttl) = cache_ttl(&response).filter(|_| cacheable_query) {
@@ -320,7 +323,7 @@ impl DnsServer {
                     return packet;
                 }
                 Err(error) => {
-                    tracing::warn!(%error, upstream = %address, "DNS 上游查询失败，尝试下一个")
+                    tracing::warn!(error = format!("{error:#}"), %upstream, "DNS 上游查询失败，尝试下一个")
                 }
             }
         }
@@ -411,47 +414,6 @@ fn cache_ttl(response: &Message) -> Option<Duration> {
             .min(3_600)
     };
     (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)))
-}
-
-async fn query_upstream(request: &[u8], upstream: SocketAddr) -> anyhow::Result<Vec<u8>> {
-    // 包括 UDP、TCP 建连和读写的总预算，避免多个上游叠加超时无限拖长查询。
-    timeout(UPSTREAM_TIMEOUT, query_upstream_inner(request, upstream))
-        .await
-        .context("DNS 上游总查询超时")?
-}
-
-async fn query_upstream_inner(request: &[u8], upstream: SocketAddr) -> anyhow::Result<Vec<u8>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect(upstream).await?;
-    socket.send(request).await?;
-    let mut buffer = vec![0_u8; MAX_DNS_PACKET];
-    let length = timeout(UPSTREAM_TIMEOUT, socket.recv(&mut buffer))
-        .await
-        .context("DNS UDP 上游超时")??;
-    buffer.truncate(length);
-    let response = Message::from_vec(&buffer).context("DNS UDP 上游返回非法报文")?;
-    if response.truncation {
-        return query_upstream_tcp(request, upstream).await;
-    }
-    Ok(buffer)
-}
-
-async fn query_upstream_tcp(request: &[u8], upstream: SocketAddr) -> anyhow::Result<Vec<u8>> {
-    let mut stream = timeout(UPSTREAM_TIMEOUT, TcpStream::connect(upstream))
-        .await
-        .context("DNS TCP 上游连接超时")??;
-    let length = u16::try_from(request.len()).context("DNS 请求过大")?;
-    timeout(UPSTREAM_TIMEOUT, async {
-        stream.write_u16(length).await?;
-        stream.write_all(request).await?;
-        let response_length = usize::from(stream.read_u16().await?);
-        let mut response = vec![0_u8; response_length];
-        stream.read_exact(&mut response).await?;
-        Ok::<_, std::io::Error>(response)
-    })
-    .await
-    .context("DNS TCP 上游读写超时")?
-    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -567,35 +529,6 @@ mod tests {
         assert_eq!(server.cache.lock().await.entries.len(), 1);
     }
 
-    #[tokio::test]
-    async fn truncated_udp_response_falls_back_to_tcp() {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
-        let udp_worker = tokio::spawn(async move {
-            let mut buffer = [0_u8; 512];
-            let (length, source) = udp.recv_from(&mut buffer).await.unwrap();
-            let response = answer(&buffer[..length], "10.4.5.6".parse().unwrap(), true);
-            udp.send_to(&response, source).await.unwrap();
-        });
-        let tcp_worker = tokio::spawn(async move {
-            let (mut stream, _) = tcp.accept().await.unwrap();
-            let length = usize::from(stream.read_u16().await.unwrap());
-            let mut request = vec![0_u8; length];
-            stream.read_exact(&mut request).await.unwrap();
-            let response = answer(&request, "10.4.5.6".parse().unwrap(), false);
-            stream.write_u16(response.len() as u16).await.unwrap();
-            stream.write_all(&response).await.unwrap();
-        });
-        let response = query_upstream(&query(12, "tcp.example.com"), address)
-            .await
-            .unwrap();
-        let response = Message::from_vec(&response).unwrap();
-        udp_worker.await.unwrap();
-        tcp_worker.await.unwrap();
-        assert!(!response.truncation);
-        assert_eq!(response.answers.len(), 1);
-    }
     #[tokio::test]
     async fn upstream_servfail_and_refused_try_backup_but_nxdomain_is_final() {
         for code in [

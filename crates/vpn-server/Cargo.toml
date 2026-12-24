@@ -56,3 +56,4 @@ socket2 = "0.6"
 [dev-dependencies]
 tempfile = "3"
 http-body-util = "0.1"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }

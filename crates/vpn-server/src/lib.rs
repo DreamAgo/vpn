@@ -11,6 +11,7 @@ mod cluster_transit;
 pub mod config;
 pub mod controller_ha;
 pub mod dns_service;
+mod dns_upstream;
 pub mod error;
 pub mod handlers;
 pub mod log_time;
