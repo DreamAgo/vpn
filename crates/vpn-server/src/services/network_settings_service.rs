@@ -441,10 +441,8 @@ fn validate_prerequisites(
             .iter()
             .flat_map(|rule| rule.upstreams.iter()),
     ) {
-        let address: std::net::SocketAddr = upstream
-            .parse()
-            .map_err(|_| format!("DNS 上游非法：{upstream}"))?;
-        if address.ip() == std::net::IpAddr::V4(gateway) {
+        let parsed: vpn_api_types::system::DnsUpstream = upstream.parse()?;
+        if parsed.ip() == Some(std::net::IpAddr::V4(gateway)) {
             return Err(format!("DNS 上游不能指回 VPN 网关自身：{upstream}"));
         }
     }
@@ -736,6 +734,30 @@ mod tests {
             ClientDnsMode::Global
         );
         assert!(!service.view(vec![]).await.restart_required);
+
+        let gateway = {
+            let subnet: ipnet::Ipv4Net = service.desired().await.vpn.vpn_subnet.parse().unwrap();
+            subnet.hosts().next().unwrap()
+        };
+        for (upstream, accepted) in [
+            ("tls://223.5.5.5".to_owned(), true),
+            ("https://dns.alidns.com/dns-query".to_owned(), true),
+            (format!("{gateway}:53"), false),
+            (format!("tls://{gateway}"), false),
+            (format!("https://{gateway}/dns-query"), false),
+        ] {
+            let mut desired = service.desired().await;
+            desired.dns.default_upstreams = vec![upstream.clone()];
+            assert_eq!(
+                service.update(desired, &[]).await.is_ok(),
+                accepted,
+                "{upstream}"
+            );
+        }
+        assert_eq!(
+            service.shared_dns_settings().read().await.default_upstreams,
+            ["https://dns.alidns.com/dns-query"]
+        );
     }
 
     fn bypass_rules() -> Vec<LocalRouteBypassRule> {

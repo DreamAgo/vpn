@@ -28,7 +28,7 @@
 | `VPN_WG_INTERFACE` | `wg0` | 首次初始化 WireGuard 接口名；之后在“网络设置”修改并重启生效。 |
 | `VPN_SERVER_ROUTES` | （空） | 首次初始化服务端 LAN 路由，逗号分隔 CIDR；之后在“网络设置”维护。 |
 | `VPN_DNS_MODE` | `disabled` | 首次初始化客户端 DNS 策略：`disabled` / `global`。旧值 `split` 兼容解释为 `global`。 |
-| `VPN_DNS_DEFAULT_UPSTREAMS` | （空） | 首次初始化默认上游，逗号分隔 IPv4:53，如 `223.5.5.5:53,1.1.1.1:53`。 |
+| `VPN_DNS_DEFAULT_UPSTREAMS` | （空） | 首次初始化默认上游，逗号分隔，支持 `IPv4:53`、`tls://`（DoT）和 `https://`（DoH），如 `tls://223.5.5.5,https://1.12.12.12/dns-query`。见[加密上游](#内置-dns-的加密上游)。 |
 | `VPN_DNS_FORWARD_RULES` | `[]` | 首次初始化后缀转发规则 JSON 数组，如 `[{"domain":"corp.example.com","upstreams":["10.0.0.53:53"]}]`。 |
 | `VPN_DNS_STATIC_RECORDS` | `[]` | 首次初始化静态 A 记录 JSON 数组，如 `[{"name":"api.corp.example.com","address":"10.0.0.10","ttl":300}]`。 |
 | `VPN_AUDIT_RETENTION_DAYS` | `180` | 审计日志保留天数，超期由后台任务自动清理。 |
@@ -107,6 +107,22 @@ Windows 启动及无活动隧道的连接前，会在访问服务端域名之前
 升级注意：旧数据库、API 请求或客户端响应中的 `split` 模式兼容读取为 `global`，旧 `split_domains` / `domains` 字段忽略，不再输出。旧 `VPN_DNS_MODE=split` 同样表示全局，`VPN_DNS_SPLIT_DOMAINS` 已停止读取。原来只有部分域名经 VPN 解析的配置，升级并重连后会将 VPN 网关设为系统默认 DNS，不再仅限于原分流域名（上述 DoH 与其他 DNS 策略例外仍适用）；如不希望此行为，请在后台将 DNS 关闭。客户端策略仅在新连接或重连时应用，不强制刷新在线连接。
 
 内置 DNS 只绑定 VPN 网关地址的 UDP/TCP 53，不应在 Docker `ports` 或主机防火墙中发布公网 53。它只接受 VPN 子网来源，静态 A 记录优先，转发规则按最长域名后缀选择上游，其余使用默认上游，并支持上游故障切换（超时、SERVFAIL、REFUSED 等错误尝试下一上游；NXDOMAIN 为有效结果）、UDP 截断后的 TCP 回退和有界缓存。静态名称的 AAAA 等非 A 查询返回空答案，不再转发到公网。TTL 为 0 及没有 SOA 的负响应不缓存；根 NS 健康查询绕过缓存，以便发现默认上游中断。DNS 监听失败会重试，不再导致 HTTP 控制面退出。Linux 客户端需要 systemd-resolved 的 `resolvectl`；客户端不会修改 `/etc/resolv.conf` 或物理网卡 DNS。
+
+### 内置 DNS 的加密上游
+
+默认上游和转发规则的上游都支持以下写法，可以混用：
+
+| 写法 | 协议 | 说明 |
+|---|---|---|
+| `223.5.5.5:53` | 明文 UDP/TCP | 只允许 IPv4 和 53 端口。 |
+| `tls://223.5.5.5`、`tls://dns.alidns.com:853` | DoT | 端口默认 853。 |
+| `https://223.5.5.5/dns-query` | DoH | 必须写路径，端口默认 443。使用 HTTP/1.1 POST，不支持 `{?dns}` 模板，不跟随重定向，不使用系统代理。 |
+
+- **加密范围：** 只加密服务端到上游这一段。客户端到服务端的查询本来就在 VPN 隧道内。
+- **证书校验：** 始终使用内置的公共根证书，不能关闭，不支持自签名证书。写 IP 时要求证书包含该 IP。
+- **优先写 IP：** 写域名时，要先用服务端系统的 DNS 解析这个域名，这一次通常是明文。若系统 DNS 指向 VPN 网关自身，会形成循环，此时必须写 IP。
+- **不自动降级：** 加密上游失败时只会尝试列表中的下一个上游。列表里如果留有明文上游，查询就可能以明文发出；要求全程加密时，请只配置加密上游。
+- **回退版本：** v0.1.59 及更早的服务端不认识加密上游，会判定网络设置损坏并拒绝启动。回退前先在后台把所有上游改回 `IPv4:53`。
 
 ## WireGuard 数据平面后端（`VPN_WG_BACKEND`）
 

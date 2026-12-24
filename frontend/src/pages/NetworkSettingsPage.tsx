@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Radio, Row, Select, Space, Switch, Typography } from 'antd';
+import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Radio, Row, Select, Space, Switch, Typography, type FormRule } from 'antd';
 import { DeleteOutlined, PlusOutlined, SaveOutlined } from '@ant-design/icons';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
@@ -39,6 +39,24 @@ function validateBypassSubnets(_: unknown, values: unknown): Promise<void> {
     ? Promise.resolve()
     : Promise.reject(new Error('请输入合法 IPv4 CIDR，不支持 /0、回环、链路本地、组播或保留地址'));
 }
+
+const UPSTREAM_HOST = '(?:(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[A-Za-z0-9-]+\\.)+[A-Za-z0-9-]*[A-Za-z][A-Za-z0-9-]*)';
+const PLAIN_UPSTREAM = /^(?:\d{1,3}\.){3}\d{1,3}:53$/;
+const ENCRYPTED_UPSTREAM = new RegExp(`^(?:tls://${UPSTREAM_HOST}(?::\\d{1,5})?|https://${UPSTREAM_HOST}(?::\\d{1,5})?/[^\\s,#{}]+)$`);
+
+const dnsUpstreamRules: FormRule[] = [
+  {
+    validator: (_, values: string[] = []) => values.every((value) => PLAIN_UPSTREAM.test(value) || ENCRYPTED_UPSTREAM.test(value))
+      ? Promise.resolve()
+      : Promise.reject(new Error('请输入 IPv4:53、tls://主机 或 https://主机/路径，例如 tls://223.5.5.5')),
+  },
+  {
+    warningOnly: true,
+    validator: (_, values: string[] = []) => values.some((value) => PLAIN_UPSTREAM.test(value)) && values.some((value) => ENCRYPTED_UPSTREAM.test(value))
+      ? Promise.reject(new Error('同时配置了明文上游：加密上游失败时，查询会以明文发出'))
+      : Promise.resolve(),
+  },
+];
 
 function changedRestartFields(applied: DataPlaneSettings, desired: DataPlaneSettings): string[] {
   const fields: Array<[string, unknown, unknown]> = [
@@ -98,7 +116,6 @@ export function NetworkSettingsPage() {
     mutation.mutate({ request, version: editVersion.current });
   };
   const endpointRule = { pattern: /^[^:\s]+:\d+$/, message: '请输入 host:port' };
-  const dnsUpstreamRule = { pattern: /^(?:\d{1,3}\.){3}\d{1,3}:53$/, message: '请输入 IPv4:53，例如 223.5.5.5:53' };
   const domainRule = { pattern: /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$/, message: '请输入完整域名，不支持通配符' };
   const restartChanges = data ? changedRestartFields(data.applied, data.desired) : [];
 
@@ -188,8 +205,8 @@ export function NetworkSettingsPage() {
             </Radio.Group>
           </Form.Item>
           <Paragraph type="secondary">启用后，将 VPN 网关设为客户端系统默认 DNS，不改变数据流量路由；应用自带的 DoH 不在接管范围内，也不覆盖其他 VPN 或系统已有的更具体 DNS 策略。DNS 仅监听 VPN 网关的 UDP/TCP 53，不发布公网端口，客户端断开时恢复原 DNS。策略变更在新连接或重连时生效。</Paragraph>
-          <Form.Item name={['desired','dns','defaultUpstreams']} label="默认上游" rules={dnsMode === 'disabled' ? [] : [{ required: true, message: '启用 DNS 时至少配置一个默认上游' }, { validator: (_, values: string[] = []) => values.every((value) => dnsUpstreamRule.pattern.test(value)) ? Promise.resolve() : Promise.reject(new Error(dnsUpstreamRule.message)) }]}>
-            <Select mode="tags" tokenSeparators={[',']} placeholder="223.5.5.5:53" />
+          <Form.Item name={['desired','dns','defaultUpstreams']} label="默认上游" extra="支持明文 IPv4:53、DoT（tls://223.5.5.5）和 DoH（https://223.5.5.5/dns-query）。按顺序尝试，前一个失败才用下一个。" rules={dnsMode === 'disabled' ? [] : [{ required: true, message: '启用 DNS 时至少配置一个默认上游' }, ...dnsUpstreamRules]}>
+            <Select mode="tags" tokenSeparators={[',']} placeholder="tls://223.5.5.5" />
           </Form.Item>
 
           <Title level={5}>按域名选择上游</Title>
@@ -198,7 +215,7 @@ export function NetworkSettingsPage() {
             {(fields, { add, remove }) => <Space direction="vertical" style={{ width: '100%' }}>
               {fields.map(({ key, name: fieldName }) => <Row gutter={12} key={key} align="top">
                 <Col xs={24} md={9}><Form.Item name={[fieldName,'domain']} rules={[{ required: true }, domainRule]}><Input placeholder="internal.example.com" /></Form.Item></Col>
-                <Col xs={21} md={13}><Form.Item name={[fieldName,'upstreams']} rules={[{ required: true }, { validator: (_, values: string[] = []) => values.every((value) => dnsUpstreamRule.pattern.test(value)) ? Promise.resolve() : Promise.reject(new Error(dnsUpstreamRule.message)) }]}><Select mode="tags" tokenSeparators={[',']} placeholder="10.0.0.53:53" /></Form.Item></Col>
+                <Col xs={21} md={13}><Form.Item name={[fieldName,'upstreams']} rules={[{ required: true }, ...dnsUpstreamRules]}><Select mode="tags" tokenSeparators={[',']} placeholder="10.0.0.53:53" /></Form.Item></Col>
                 <Col xs={3} md={2}><Button danger type="text" aria-label="删除转发规则" icon={<DeleteOutlined />} onClick={() => remove(fieldName)} /></Col>
               </Row>)}
               <Button icon={<PlusOutlined />} onClick={() => add({ domain: '', upstreams: [] })}>添加转发规则</Button>
